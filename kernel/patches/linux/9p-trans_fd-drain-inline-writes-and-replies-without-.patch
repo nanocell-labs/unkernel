@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 04:51:17 +0000
+Subject: [PATCH] 9p: trans_fd: drain inline writes and replies without
+ workqueue bounce
+
+Attempt synchronous inline p9_write_work() and p9_read_work() (reading header and payload in one pass) inside p9_fd_request() before falling back to p9_poll_mux() and wait_event_killable(), eliminating workqueue JSPI context switches when a synchronous host transport such as kwvsock has already queued the reply.
+---
+ net/9p/trans_fd.c | 36 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/net/9p/trans_fd.c b/net/9p/trans_fd.c
+--- a/net/9p/trans_fd.c
++++ b/net/9p/trans_fd.c
+@@ -326,6 +326,17 @@ static void p9_read_work(struct work_struct *work)
+ 		m->rc.sdata = m->rreq->rc.sdata;
+ 		memcpy(m->rc.sdata, m->tmp_buf, m->rc.capacity);
+ 		m->rc.capacity = m->rc.size;
++
++		/* Read available payload immediately in the same pass. */
++		if (m->rc.offset < m->rc.capacity) {
++			err = p9_fd_read(m->client, m->rc.sdata + m->rc.offset,
++					 m->rc.capacity - m->rc.offset);
++			if (err == -EAGAIN)
++				goto end_clear;
++			if (err <= 0)
++				goto error;
++			m->rc.offset += err;
++		}
+ 	}
+ 
+ 	/* packet is read in
+@@ -655,7 +666,30 @@ static int p9_fd_request(struct p9_client *client, struct p9_req_t *req)
+ 	list_add_tail(&req->req_list, &m->unsent_req_list);
+ 	spin_unlock(&m->req_lock);
+ 
+-	p9_poll_mux(m);
++	/*
++	 * Fast path: send synchronously inline and drain an inline reply
++	 * before returning to wait_event_killable(), avoiding workqueue
++	 * context switches on synchronous host transports (kwvsock).
++	 */
++	if (READ_ONCE(m->err) >= 0 && !test_and_set_bit(Wworksched, &m->wsched))
++		p9_write_work(&m->wq);
++
++	if (READ_ONCE(req->status) == REQ_STATUS_SENT &&
++	    READ_ONCE(m->err) >= 0) {
++		int tries;
++
++		for (tries = 0; tries < 4 &&
++		     READ_ONCE(req->status) == REQ_STATUS_SENT; tries++) {
++			if (!(p9_fd_poll(m->client, NULL, NULL) & EPOLLIN))
++				break;
++			if (test_and_set_bit(Rworksched, &m->wsched))
++				break;
++			p9_read_work(&m->rq);
++		}
++	}
++
++	if (READ_ONCE(req->status) < REQ_STATUS_RCVD)
++		p9_poll_mux(m);
+ 
+ 	return 0;
+ }

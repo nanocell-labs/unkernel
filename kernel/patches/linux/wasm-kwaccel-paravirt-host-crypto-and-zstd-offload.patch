@@ -1,0 +1,630 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 04:51:18 +0000
+Subject: [PATCH] wasm: kwaccel, paravirt host crypto and zstd offload
+
+Add /dev/kwaccel (CONFIG_KWACCEL), a misc character device exposing synchronous, non-suspending, SMP-safe scatter-gather crypto (SHA-256/512, AES-128/256-GCM, ChaCha20-Poly1305) and single-frame zstd offload via unkernel.wasm_driver_accel_op(). Tracks streaming handles per open file description and registers nothing when the host reports no capabilities.
+---
+ drivers/misc/Kconfig         |   9 +
+ drivers/misc/Makefile        |   1 +
+ drivers/misc/kwaccel.c       | 506 +++++++++++++++++++++++++++++++++++
+ include/uapi/linux/kwaccel.h |  72 +++++
+ 4 files changed, 588 insertions(+)
+ create mode 100644 drivers/misc/kwaccel.c
+ create mode 100644 include/uapi/linux/kwaccel.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -596,6 +596,15 @@ source "drivers/misc/bcm-vk/Kconfig"
+ source "drivers/misc/cardreader/Kconfig"
+ source "drivers/misc/uacce/Kconfig"
+ source "drivers/misc/pvpanic/Kconfig"
++config KWACCEL
++	bool "unkernel paravirt host crypto and zstd offload"
++	depends on WASM
++	help
++	  Exposes /dev/kwaccel so guest libraries (OpenSSL 3 provider,
++	  zstd shim) can offload bulk hashing, AEAD and zstd compression to
++	  the host through unkernel.wasm_driver_accel_op(). Without host
++	  support nothing is registered.
++
+ config KWSHM
+ 	bool "unkernel host access to shmem files"
+ 	depends on WASM && SHMEM && MEMFD_CREATE
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -73,3 +73,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
+ obj-$(CONFIG_KWSHM)		+= kwshm.o
++obj-$(CONFIG_KWACCEL)		+= kwaccel.o
+diff --git a/drivers/misc/kwaccel.c b/drivers/misc/kwaccel.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/kwaccel.c
+@@ -0,0 +1,506 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * kwaccel: synchronous paravirt crypto & zstd offload device (/dev/kwaccel).
++ *
++ * Pins user input/output buffers into direct-mapped scatter-gather entries
++ * (struct kwaccel_sg), copies small control buffers (key, nonce, AAD, tag)
++ * into kernel memory, and invokes the synchronous, non-suspending, SMP-safe
++ * host import unkernel.wasm_driver_accel_op(desc_ptr).
++ *
++ * Streaming handles are tracked per open file description so cross-fd handle
++ * access is rejected (-EBADF) and leaked handles are freed on close().
++ * Without host support (OP_QUERY returns < 0 or 0 caps) nothing is registered.
++ */
++
++#include <linux/build_bug.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/kwaccel.h>
++#include <asm/wasm.h>
++
++/* 16 bytes — guest physical scatter-gather entry in memory 0 */
++struct kwaccel_sg {
++	u64 addr;	/*  0 */
++	u32 len;	/*  8 */
++	u32 flags;	/* 12: must be 0 */
++};
++
++/* 112 bytes — kernel<->host descriptor in memory 0 */
++struct kwaccel_desc {
++	u32 abi_version;	/*   0: 1 */
++	u32 opcode;		/*   4: KWACCEL_OP_* */
++	u32 flags;		/*   8: reserved, 0 */
++	u32 handle;		/*  12: in/out streaming handle */
++	u64 in_sg_addr;	/*  16: phys addr of kwaccel_sg[in_sg_count] */
++	u32 in_sg_count;	/*  24 */
++	u32 in_len;		/*  28: sum(in_sg[i].len) */
++	u64 out_sg_addr;	/*  32: phys addr of kwaccel_sg[out_sg_count] */
++	u32 out_sg_count;	/*  40 */
++	u32 out_cap;		/*  44: sum(out_sg[i].len) */
++	u64 key_addr;		/*  48 */
++	u32 key_len;		/*  56 */
++	u32 nonce_len;		/*  60 */
++	u64 nonce_addr;	/*  64 */
++	u64 aad_addr;		/*  72 */
++	u32 aad_len;		/*  80 */
++	u32 tag_len;		/*  84 */
++	u64 tag_addr;		/*  88 */
++	u32 out_len;		/*  96: host->guest bytes written */
++	s32 param;		/* 100: zstd level */
++	u64 out_caps;		/* 104: host->guest caps bitmask on OP_QUERY */
++};
++
++static_assert(sizeof(struct kwaccel_sg) == 16);
++static_assert(sizeof(struct kwaccel_desc) == 112);
++static_assert(sizeof(struct kwaccel_ioctl_req) == 104);
++static_assert(offsetof(struct kwaccel_desc, out_caps) == 104);
++static_assert(offsetof(struct kwaccel_ioctl_req, out_caps) == 96);
++
++int wasm_driver_accel_op(struct kwaccel_desc *desc)
++	__unkernel_import(wasm_driver_accel_op);
++
++struct kwaccel_file {
++	struct mutex lock;
++	u32 handles[KWACCEL_MAX_HANDLES];
++	u32 nr_handles;
++};
++
++struct kwaccel_pinned {
++	struct page **pages;
++	long nr_pages;
++	struct kwaccel_sg *sg;
++	u32 sg_count;
++	struct kwaccel_sg sg_inline[16];
++	bool write;
++	bool heap_sg;
++};
++
++static bool kwaccel_is_handle_init(u32 op)
++{
++	return op == KWACCEL_OP_SHA256_INIT || op == KWACCEL_OP_SHA512_INIT;
++}
++
++static bool kwaccel_is_handle_use(u32 op)
++{
++	return op == KWACCEL_OP_SHA256_UPDATE || op == KWACCEL_OP_SHA256_FINAL ||
++	       op == KWACCEL_OP_SHA512_UPDATE || op == KWACCEL_OP_SHA512_FINAL ||
++	       op == KWACCEL_OP_HANDLE_FREE;
++}
++
++static bool kwaccel_is_handle_end(u32 op)
++{
++	return op == KWACCEL_OP_SHA256_FINAL || op == KWACCEL_OP_SHA512_FINAL ||
++	       op == KWACCEL_OP_HANDLE_FREE;
++}
++
++static bool kwaccel_is_aead_seal(u32 op)
++{
++	return op == KWACCEL_OP_AES_128_GCM_SEAL ||
++	       op == KWACCEL_OP_AES_256_GCM_SEAL ||
++	       op == KWACCEL_OP_CHACHA20_POLY1305_SEAL;
++}
++
++static bool kwaccel_is_aead_open(u32 op)
++{
++	return op == KWACCEL_OP_AES_128_GCM_OPEN ||
++	       op == KWACCEL_OP_AES_256_GCM_OPEN ||
++	       op == KWACCEL_OP_CHACHA20_POLY1305_OPEN;
++}
++
++static bool kwaccel_file_has_handle(struct kwaccel_file *kf, u32 h)
++{
++	u32 i;
++
++	for (i = 0; i < kf->nr_handles; i++)
++		if (kf->handles[i] == h)
++			return true;
++	return false;
++}
++
++static int kwaccel_file_add_handle(struct kwaccel_file *kf, u32 h)
++{
++	if (kf->nr_handles >= KWACCEL_MAX_HANDLES)
++		return -EMFILE;
++	kf->handles[kf->nr_handles++] = h;
++	return 0;
++}
++
++static void kwaccel_file_del_handle(struct kwaccel_file *kf, u32 h)
++{
++	u32 i;
++
++	for (i = 0; i < kf->nr_handles; i++) {
++		if (kf->handles[i] == h) {
++			kf->handles[i] = kf->handles[--kf->nr_handles];
++			return;
++		}
++	}
++}
++
++static int kwaccel_pin_user(u64 uptr, u32 len, bool write,
++			    struct kwaccel_pinned *pin)
++{
++	unsigned long start, end, nr_pages, off;
++	u32 rem, sg_cnt = 0;
++	long got, i;
++
++	memset(pin, 0, sizeof(*pin));
++	pin->write = write;
++	if (!len)
++		return 0;
++	if (!uptr)
++		return -EFAULT;
++	if (len > KWACCEL_MAX_OP_BYTES)
++		return -E2BIG;
++
++	start = (unsigned long)uptr;
++	if (!access_ok((void __user *)start, len))
++		return -EFAULT;
++	if (start + len < start || start + len > TASK_SIZE)
++		return -EFAULT;
++	end = PAGE_ALIGN(start + len);
++	if (end < start)
++		return -EFAULT;
++	nr_pages = (end - (start & PAGE_MASK)) >> PAGE_SHIFT;
++	if (nr_pages > KWACCEL_MAX_SG)
++		return -E2BIG;
++
++	pin->pages = kvmalloc_array(nr_pages, sizeof(*pin->pages), GFP_KERNEL);
++	if (!pin->pages)
++		return -ENOMEM;
++
++	got = pin_user_pages_fast(start & PAGE_MASK, nr_pages,
++				  write ? FOLL_WRITE : 0, pin->pages);
++	if (got < 0) {
++		kvfree(pin->pages);
++		pin->pages = NULL;
++		return got;
++	}
++	if ((unsigned long)got != nr_pages) {
++		unpin_user_pages(pin->pages, got);
++		kvfree(pin->pages);
++		pin->pages = NULL;
++		return -EFAULT;
++	}
++	pin->nr_pages = got;
++
++	if (nr_pages <= ARRAY_SIZE(pin->sg_inline)) {
++		pin->sg = pin->sg_inline;
++	} else {
++		pin->sg = kvmalloc_array(nr_pages, sizeof(*pin->sg), GFP_KERNEL);
++		if (!pin->sg) {
++			unpin_user_pages(pin->pages, pin->nr_pages);
++			kvfree(pin->pages);
++			pin->pages = NULL;
++			pin->nr_pages = 0;
++			return -ENOMEM;
++		}
++		pin->heap_sg = true;
++	}
++
++	off = start & ~PAGE_MASK;
++	rem = len;
++	for (i = 0; i < got; i++) {
++		u64 paddr = (u64)(unsigned long)page_address(pin->pages[i]) + off;
++		u32 chunk = min_t(u32, rem, PAGE_SIZE - off);
++
++		off = 0;
++		rem -= chunk;
++		if (sg_cnt &&
++		    pin->sg[sg_cnt - 1].addr + pin->sg[sg_cnt - 1].len == paddr) {
++			pin->sg[sg_cnt - 1].len += chunk;
++		} else {
++			pin->sg[sg_cnt].addr = paddr;
++			pin->sg[sg_cnt].len = chunk;
++			pin->sg[sg_cnt].flags = 0;
++			sg_cnt++;
++		}
++	}
++	pin->sg_count = sg_cnt;
++	return 0;
++}
++
++static void kwaccel_unpin_user(struct kwaccel_pinned *pin, bool dirty)
++{
++	if (pin->heap_sg)
++		kvfree(pin->sg);
++	if (pin->pages) {
++		if (pin->write && dirty)
++			unpin_user_pages_dirty_lock(pin->pages, pin->nr_pages, true);
++		else
++			unpin_user_pages(pin->pages, pin->nr_pages);
++		kvfree(pin->pages);
++	}
++}
++
++static int kwaccel_open(struct inode *inode, struct file *file)
++{
++	struct kwaccel_file *kf;
++
++	kf = kzalloc(sizeof(*kf), GFP_KERNEL);
++	if (!kf)
++		return -ENOMEM;
++	mutex_init(&kf->lock);
++	file->private_data = kf;
++	return 0;
++}
++
++static int kwaccel_release(struct inode *inode, struct file *file)
++{
++	struct kwaccel_file *kf = file->private_data;
++	u32 i;
++
++	if (!kf)
++		return 0;
++	for (i = 0; i < kf->nr_handles; i++) {
++		struct kwaccel_desc desc = {
++			.abi_version = KWACCEL_ABI_VERSION,
++			.opcode = KWACCEL_OP_HANDLE_FREE,
++			.handle = kf->handles[i],
++		};
++		wasm_driver_accel_op(&desc);
++	}
++	kfree(kf);
++	return 0;
++}
++
++static long kwaccel_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct kwaccel_file *kf = file->private_data;
++	struct kwaccel_ioctl_req req;
++	struct kwaccel_desc desc;
++	struct kwaccel_pinned in_pin = { }, out_pin = { };
++	u8 key_buf[64], nonce_buf[32], tag_buf[32], aad_stack[256];
++	void *aad_buf = NULL;
++	bool in_place = false, need_lock = false;
++	int ret;
++
++	if (cmd != KWACCEL_IOC_OP)
++		return -ENOTTY;
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (req.abi_version != KWACCEL_ABI_VERSION || req.flags != 0)
++		return -EINVAL;
++	if (req.in_len > KWACCEL_MAX_OP_BYTES ||
++	    req.out_cap > KWACCEL_MAX_OP_BYTES ||
++	    req.aad_len > KWACCEL_MAX_AAD_BYTES)
++		return -E2BIG;
++	if (req.key_len > sizeof(key_buf) ||
++	    req.nonce_len > sizeof(nonce_buf) ||
++	    req.tag_len > sizeof(tag_buf))
++		return -EINVAL;
++
++	need_lock = kwaccel_is_handle_init(req.opcode) ||
++		    kwaccel_is_handle_use(req.opcode);
++	if (need_lock) {
++		mutex_lock(&kf->lock);
++		if (kwaccel_is_handle_init(req.opcode) &&
++		    kf->nr_handles >= KWACCEL_MAX_HANDLES) {
++			mutex_unlock(&kf->lock);
++			return -EMFILE;
++		}
++		if (kwaccel_is_handle_use(req.opcode) &&
++		    !kwaccel_file_has_handle(kf, req.handle)) {
++			mutex_unlock(&kf->lock);
++			return -EBADF;
++		}
++	}
++
++	memset(&desc, 0, sizeof(desc));
++	desc.abi_version = KWACCEL_ABI_VERSION;
++	desc.opcode = req.opcode;
++	desc.handle = req.handle;
++	desc.param = req.param;
++
++	if (req.key_len) {
++		if (!req.key_ptr ||
++		    copy_from_user(key_buf, (void __user *)(unsigned long)req.key_ptr, req.key_len)) {
++			ret = -EFAULT;
++			goto out_unlock;
++		}
++		desc.key_addr = (u64)(unsigned long)key_buf;
++		desc.key_len = req.key_len;
++	}
++
++	if (req.nonce_len) {
++		if (!req.nonce_ptr ||
++		    copy_from_user(nonce_buf, (void __user *)(unsigned long)req.nonce_ptr, req.nonce_len)) {
++			ret = -EFAULT;
++			goto out_unlock;
++		}
++		desc.nonce_addr = (u64)(unsigned long)nonce_buf;
++		desc.nonce_len = req.nonce_len;
++	}
++
++	if (req.aad_len) {
++		if (!req.aad_ptr) {
++			ret = -EFAULT;
++			goto out_unlock;
++		}
++		aad_buf = req.aad_len <= sizeof(aad_stack) ?
++			  aad_stack : kvmalloc(req.aad_len, GFP_KERNEL);
++		if (!aad_buf) {
++			ret = -ENOMEM;
++			goto out_unlock;
++		}
++		if (copy_from_user(aad_buf, (void __user *)(unsigned long)req.aad_ptr, req.aad_len)) {
++			ret = -EFAULT;
++			goto out_aad;
++		}
++		desc.aad_addr = (u64)(unsigned long)aad_buf;
++		desc.aad_len = req.aad_len;
++	}
++
++	if (req.tag_len) {
++		if (!req.tag_ptr) {
++			ret = -EFAULT;
++			goto out_aad;
++		}
++		if (kwaccel_is_aead_open(req.opcode) &&
++		    copy_from_user(tag_buf, (void __user *)(unsigned long)req.tag_ptr, req.tag_len)) {
++			ret = -EFAULT;
++			goto out_aad;
++		}
++		desc.tag_addr = (u64)(unsigned long)tag_buf;
++		desc.tag_len = req.tag_len;
++	}
++
++	in_place = req.in_len && req.out_cap &&
++		   req.in_ptr == req.out_ptr && req.in_len == req.out_cap;
++	if (in_place) {
++		ret = kwaccel_pin_user(req.in_ptr, req.in_len, true, &in_pin);
++		if (ret)
++			goto out_aad;
++		desc.in_sg_addr = (u64)(unsigned long)in_pin.sg;
++		desc.in_sg_count = in_pin.sg_count;
++		desc.in_len = req.in_len;
++		desc.out_sg_addr = desc.in_sg_addr;
++		desc.out_sg_count = desc.in_sg_count;
++		desc.out_cap = req.out_cap;
++	} else {
++		ret = kwaccel_pin_user(req.in_ptr, req.in_len, false, &in_pin);
++		if (ret)
++			goto out_aad;
++		ret = kwaccel_pin_user(req.out_ptr, req.out_cap, true, &out_pin);
++		if (ret) {
++			kwaccel_unpin_user(&in_pin, false);
++			goto out_aad;
++		}
++		desc.in_sg_addr = (u64)(unsigned long)in_pin.sg;
++		desc.in_sg_count = in_pin.sg_count;
++		desc.in_len = req.in_len;
++		desc.out_sg_addr = (u64)(unsigned long)out_pin.sg;
++		desc.out_sg_count = out_pin.sg_count;
++		desc.out_cap = req.out_cap;
++	}
++
++	ret = wasm_driver_accel_op(&desc);
++
++	if (in_place) {
++		kwaccel_unpin_user(&in_pin, ret == 0);
++	} else {
++		kwaccel_unpin_user(&out_pin, ret == 0);
++		kwaccel_unpin_user(&in_pin, false);
++	}
++
++	{
++		u64 added_handle = 0;
++
++		if (need_lock) {
++			if (ret == 0 && kwaccel_is_handle_init(req.opcode)) {
++				int add_err = kwaccel_file_add_handle(kf, desc.handle);
++
++				if (add_err) {
++					struct kwaccel_desc fdesc = {
++						.abi_version = KWACCEL_ABI_VERSION,
++						.opcode = KWACCEL_OP_HANDLE_FREE,
++						.handle = desc.handle,
++					};
++					wasm_driver_accel_op(&fdesc);
++					ret = add_err;
++				} else {
++					added_handle = desc.handle;
++				}
++			} else if ((ret == 0 && kwaccel_is_handle_end(req.opcode)) ||
++				   ret == -ESTALE) {
++				kwaccel_file_del_handle(kf, req.handle);
++			}
++		}
++
++		if (ret == 0) {
++			if (req.tag_len && kwaccel_is_aead_seal(req.opcode) &&
++			    copy_to_user((void __user *)(unsigned long)req.tag_ptr,
++					 tag_buf, req.tag_len)) {
++				ret = -EFAULT;
++			} else {
++				req.handle = desc.handle;
++				req.out_len = desc.out_len;
++				req.out_caps = desc.out_caps;
++				if (copy_to_user((void __user *)arg, &req, sizeof(req)))
++					ret = -EFAULT;
++			}
++			if (ret && added_handle) {
++				struct kwaccel_desc fdesc = {
++					.abi_version = KWACCEL_ABI_VERSION,
++					.opcode = KWACCEL_OP_HANDLE_FREE,
++					.handle = added_handle,
++				};
++				kwaccel_file_del_handle(kf, added_handle);
++				wasm_driver_accel_op(&fdesc);
++			}
++		}
++	}
++
++out_aad:
++	if (aad_buf && aad_buf != aad_stack)
++		kvfree(aad_buf);
++out_unlock:
++	if (need_lock)
++		mutex_unlock(&kf->lock);
++	memzero_explicit(key_buf, sizeof(key_buf));
++	memzero_explicit(nonce_buf, sizeof(nonce_buf));
++	memzero_explicit(tag_buf, sizeof(tag_buf));
++	return ret;
++}
++
++static const struct file_operations kwaccel_fops = {
++	.owner		= THIS_MODULE,
++	.open		= kwaccel_open,
++	.release	= kwaccel_release,
++	.unlocked_ioctl	= kwaccel_ioctl,
++};
++
++static struct miscdevice kwaccel_miscdev = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "kwaccel",
++	.fops	= &kwaccel_fops,
++	.mode	= 0666,
++};
++
++static int __init kwaccel_init(void)
++{
++	struct kwaccel_desc q = {
++		.abi_version = KWACCEL_ABI_VERSION,
++		.opcode = KWACCEL_OP_QUERY,
++	};
++	int err;
++
++	err = wasm_driver_accel_op(&q);
++	if (err < 0 || !q.out_caps) {
++		pr_info("kwaccel: no host accelerator\n");
++		return 0;
++	}
++	err = misc_register(&kwaccel_miscdev);
++	if (err)
++		return err;
++	pr_info("kwaccel: host accelerator caps %#llx (/dev/kwaccel)\n",
++		q.out_caps);
++	return 0;
++}
++device_initcall(kwaccel_init);
+diff --git a/include/uapi/linux/kwaccel.h b/include/uapi/linux/kwaccel.h
+new file mode 100644
+--- /dev/null
++++ b/include/uapi/linux/kwaccel.h
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * /dev/kwaccel userspace ioctl ABI v1 (unkernel paravirt crypto & zstd offload).
++ */
++#ifndef _UAPI_LINUX_KWACCEL_H
++#define _UAPI_LINUX_KWACCEL_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define KWACCEL_ABI_VERSION		1U
++#define KWACCEL_MAX_HANDLES		256U
++#define KWACCEL_MAX_OP_BYTES		(16U * 1024U * 1024U)
++#define KWACCEL_MAX_AAD_BYTES		(64U * 1024U)
++#define KWACCEL_MAX_SG			4097U
++#define KWACCEL_MAX_ZSTD_WINDOW_LOG	23U
++
++/* Opcodes */
++#define KWACCEL_OP_QUERY			0x00U
++#define KWACCEL_OP_SHA256_ONESHOT		0x10U
++#define KWACCEL_OP_SHA256_INIT			0x11U
++#define KWACCEL_OP_SHA256_UPDATE		0x12U
++#define KWACCEL_OP_SHA256_FINAL			0x13U
++#define KWACCEL_OP_SHA512_ONESHOT		0x18U
++#define KWACCEL_OP_SHA512_INIT			0x19U
++#define KWACCEL_OP_SHA512_UPDATE		0x1AU
++#define KWACCEL_OP_SHA512_FINAL			0x1BU
++#define KWACCEL_OP_HANDLE_FREE			0x1FU
++#define KWACCEL_OP_AES_128_GCM_SEAL		0x20U
++#define KWACCEL_OP_AES_128_GCM_OPEN		0x21U
++#define KWACCEL_OP_AES_256_GCM_SEAL		0x22U
++#define KWACCEL_OP_AES_256_GCM_OPEN		0x23U
++#define KWACCEL_OP_CHACHA20_POLY1305_SEAL	0x24U
++#define KWACCEL_OP_CHACHA20_POLY1305_OPEN	0x25U
++#define KWACCEL_OP_ZSTD_COMPRESS		0x30U
++#define KWACCEL_OP_ZSTD_DECOMPRESS		0x31U
++
++/* Capability bitmask returned in out_caps by KWACCEL_OP_QUERY */
++#define KWACCEL_CAP_SHA256			(1ULL << 0)
++#define KWACCEL_CAP_SHA512			(1ULL << 1)
++#define KWACCEL_CAP_AES_128_GCM			(1ULL << 2)
++#define KWACCEL_CAP_AES_256_GCM			(1ULL << 3)
++#define KWACCEL_CAP_CHACHA20_POLY1305		(1ULL << 4)
++#define KWACCEL_CAP_ZSTD			(1ULL << 5)
++
++/* 104 bytes — fixed-layout user<->kernel ioctl request */
++struct kwaccel_ioctl_req {
++	__u32 abi_version;	/*  0 */
++	__u32 opcode;		/*  4 */
++	__u32 flags;		/*  8 */
++	__u32 handle;		/* 12 */
++	__u64 in_ptr;		/* 16 */
++	__u32 in_len;		/* 24 */
++	__u32 out_cap;		/* 28 */
++	__u64 out_ptr;		/* 32 */
++	__u64 key_ptr;		/* 40 */
++	__u32 key_len;		/* 48 */
++	__u32 nonce_len;	/* 52 */
++	__u64 nonce_ptr;	/* 56 */
++	__u64 aad_ptr;		/* 64 */
++	__u32 aad_len;		/* 72 */
++	__u32 tag_len;		/* 76 */
++	__u64 tag_ptr;		/* 80 */
++	__u32 out_len;		/* 88 */
++	__s32 param;		/* 92 */
++	__u64 out_caps;		/* 96 */
++};
++
++#define KWACCEL_IOC_MAGIC	'K'
++#define KWACCEL_IOC_OP		_IOWR(KWACCEL_IOC_MAGIC, 0x01, struct kwaccel_ioctl_req)
++
++#endif /* _UAPI_LINUX_KWACCEL_H */

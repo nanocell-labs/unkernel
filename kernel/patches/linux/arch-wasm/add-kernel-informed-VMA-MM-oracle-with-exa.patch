@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:01:31 +0000
+Subject: [PATCH] arch/wasm: add kernel-informed VMA/MM oracle with exact
+ fallback
+
+Add KWACCEL_CAP_MM_ORACLE (1 << 19), KWACCEL_OP_MM_ORACLE_UPDATE (0x52),
+and the 64-byte struct kw_mm_oracle_state multiplexed over the existing
+wasm_driver_accel_op() import (zero new Wasm imports, KW_ABI_VERSION 9).
+
+Reports exact per-mm flags (KW_MM_F_SINGLE_THREAD, KW_MM_F_HOMOGENEOUS_16K,
+KW_MM_F_HAS_RWX, KW_MM_F_MM_EXIT), primary immutable RO [ro_start, ro_end),
+stack [stack_start, stack_end), brk [brk_start, brk_end), total_vm_pages,
+pid, and monotonic seq:
+- Single-thread fallback is cleared and notified synchronously in copy_mm()
+  on clone(CLONE_VM) before copy_thread() or wake_up_new_task() lets thread
+  #2 execute.
+- 16 KiB superpage homogeneity, RWX presence, and immutable RO ranges are
+  updated synchronously inside mprotect_fixup() (under mmap_write_lock) and
+  after mmap/munmap/brk/mremap syscalls, execve (start_thread), and
+  kw_mm_release().
+- user_mode_loop() performs a single predicted-not-taken capability check
+  when KWACCEL_CAP_MM_ORACLE is not advertised (zero overhead on legacy
+  hosts) and syncs fork/vfork/stack-growth/snapshot-restore transitions.
+---
+ arch/wasm/include/asm/kw_host_ext.h |  60 +++++
+ arch/wasm/include/asm/mmu.h         |  17 ++
+ arch/wasm/include/asm/mmu_context.h |  19 ++
+ arch/wasm/kernel/host_ext.c         | 355 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/process.c          |   1 +
+ arch/wasm/kernel/traps.c            |  37 +++
+ arch/wasm/mm/tlb.c                  |  17 ++
+ kernel/fork.c                       |   6 +
+ mm/mprotect.c                       |   6 +
+ 9 files changed, 518 insertions(+)
+
+diff --git a/arch/wasm/include/asm/kw_host_ext.h b/arch/wasm/include/asm/kw_host_ext.h
+--- a/arch/wasm/include/asm/kw_host_ext.h
++++ b/arch/wasm/include/asm/kw_host_ext.h
+@@ -23,6 +23,7 @@ struct mm_struct;
+ #define KWACCEL_CAP_IO_RING		(1ULL << 16)	/* shared-mem SQ/CQ I/O rings */
+ #define KWACCEL_CAP_ELF_BUILDID		(1ULL << 17)	/* execve/mmap ELF Build-ID notify */
+ #define KWACCEL_CAP_DAX_RO		(1ULL << 18)	/* zero-double-cache DAX RO window */
++#define KWACCEL_CAP_MM_ORACLE		(1ULL << 19)	/* VMA/MM oracle state updates */
+ 
+ /* Shared-memory io_ring control opcodes (multiplexed over wasm_driver_accel_op). */
+ #define KWACCEL_OP_IORING_REGISTER	0x40U
+@@ -33,6 +34,9 @@ struct mm_struct;
+ #define KWACCEL_OP_ELF_MAP_NOTIFY	0x50U
+ #define KWACCEL_OP_ELF_UNMAP_NOTIFY	0x51U
+ 
++/* Kernel-informed VMA/MM oracle update opcode (64-byte payload). */
++#define KWACCEL_OP_MM_ORACLE_UPDATE	0x52U
++
+ /* Zero-double-cache DAX RO control opcodes. */
+ #define KWACCEL_OP_DAX_INFO		0x60U
+ #define KWACCEL_OP_DAX_BIND_BLK		0x61U
+@@ -125,6 +129,53 @@ static_assert(offsetof(struct kw_elf_notify_event, build_id) == 64);
+ static_assert(sizeof(struct kwdax_info) == 32);
+ static_assert(offsetof(struct kwdax_info, flags) == 24);
+ 
++/*
++ * Compact 64-byte Kernel-Informed VMA/MM Oracle state snapshot.
++ * Zero implicit padding, naturally aligned, little-endian.
++ * Exact end addresses:
++ *   ro_end    = ro_start    + ((u64)ro_pages    << 12)
++ *   stack_end = stack_start + ((u64)stack_pages << 12)
++ *   brk_end   = brk_start   + ((u64)brk_pages   << 12)
++ */
++#define KW_MM_ORACLE_MAGIC		0x4B574D4FU	/* "KWMO" */
++#define KW_MM_ORACLE_VERSION		1U
++
++#define KW_MM_F_SINGLE_THREAD		(1U << 0)	/* mm_users == 1 && nr_threads == 1 */
++#define KW_MM_F_HOMOGENEOUS_16K		(1U << 1)	/* zero mixed-perm 16 KiB superpages */
++#define KW_MM_F_HAS_RWX			(1U << 2)	/* anonymous VM_WRITE|VM_EXEC VMA */
++#define KW_MM_F_MM_EXIT			(1U << 3)	/* mm tearing down (kw_mm_release) */
++
++struct kw_mm_oracle_state {
++	u32 magic;			/*  0: KW_MM_ORACLE_MAGIC ("KWMO") */
++	u16 version;			/*  4: KW_MM_ORACLE_VERSION (1) */
++	u16 flags;			/*  6: KW_MM_F_* */
++	u64 mm_pgd;			/*  8: __pa(mm->pgd) == cpu->pgd */
++	u64 ro_start;			/* 16: primary immutable RO range start (VA) */
++	u64 stack_start;		/* 24: primary stack VMA start (VA) */
++	u64 brk_start;			/* 32: heap brk start (VA) */
++	u32 ro_pages;			/* 40: (ro_end - ro_start) >> 12 */
++	u32 stack_pages;		/* 44: (stack_end - stack_start) >> 12 */
++	u32 brk_pages;			/* 48: (brk_end - brk_start) >> 12 */
++	u32 total_vm_pages;		/* 52: mm->total_vm (clamped to U32_MAX) */
++	u32 pid;			/* 56: task_tgid_nr(current) */
++	u32 seq;			/* 60: per-mm monotonic update sequence */
++};
++
++static_assert(sizeof(struct kw_mm_oracle_state) == 64);
++static_assert(offsetof(struct kw_mm_oracle_state, magic) == 0);
++static_assert(offsetof(struct kw_mm_oracle_state, version) == 4);
++static_assert(offsetof(struct kw_mm_oracle_state, flags) == 6);
++static_assert(offsetof(struct kw_mm_oracle_state, mm_pgd) == 8);
++static_assert(offsetof(struct kw_mm_oracle_state, ro_start) == 16);
++static_assert(offsetof(struct kw_mm_oracle_state, stack_start) == 24);
++static_assert(offsetof(struct kw_mm_oracle_state, brk_start) == 32);
++static_assert(offsetof(struct kw_mm_oracle_state, ro_pages) == 40);
++static_assert(offsetof(struct kw_mm_oracle_state, stack_pages) == 44);
++static_assert(offsetof(struct kw_mm_oracle_state, brk_pages) == 48);
++static_assert(offsetof(struct kw_mm_oracle_state, total_vm_pages) == 52);
++static_assert(offsetof(struct kw_mm_oracle_state, pid) == 56);
++static_assert(offsetof(struct kw_mm_oracle_state, seq) == 60);
++
+ /* Cached host extension capability mask (probed at boot & on snapshot restore). */
+ extern u64 kw_host_ext_cap_mask;
+ 
+@@ -161,4 +212,13 @@ void kw_elf_notify_unmap(struct mm_struct *mm, unsigned long start,
+ 			 unsigned long len);
+ void kw_elf_notify_mm_exit(struct mm_struct *mm);
+ 
++/* Kernel-informed VMA/MM oracle epoch & hooks (fast-skipped when cap absent). */
++extern u32 kw_mm_oracle_epoch;
++void kw_mm_oracle_notify_exec(struct mm_struct *mm);
++void kw_mm_oracle_on_clone_vm(struct mm_struct *mm, u64 clone_flags);
++void kw_mm_oracle_on_mprotect(struct mm_struct *mm);
++void kw_mm_oracle_on_vma_change(struct mm_struct *mm);
++void kw_mm_oracle_sync_slow(struct mm_struct *mm);
++void kw_mm_oracle_mm_exit(struct mm_struct *mm);
++
+ #endif /* _ASM_WASM_KW_HOST_EXT_H */
+diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
+--- a/arch/wasm/include/asm/mmu.h
++++ b/arch/wasm/include/asm/mmu.h
+@@ -3,9 +3,26 @@
+ #ifndef _ASM_WASM_MMU_H
+ #define _ASM_WASM_MMU_H
+ 
++#include <linux/atomic.h>
++#include <linux/types.h>
++
+ typedef struct {
+ 	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
+ 	unsigned long vdso;	/* user address of [vdso] ELF, or 0 if kw.vdso=0 */
++
++	/* Kernel-informed VMA/MM oracle state (arch/wasm/kernel/host_ext.c). */
++	atomic_t oracle_seq;
++	u32 oracle_epoch;
++	u16 oracle_flags;
++	u8  oracle_ever_mt;
++	u8  oracle_dirty;
++	u64 oracle_ro_start;
++	u64 oracle_ro_end;
++	u64 oracle_stack_start;
++	u64 oracle_stack_end;
++	u64 oracle_brk_start;
++	u64 oracle_brk_end;
++	u32 oracle_total_vm;
+ } mm_context_t;
+ 
+ #endif /* _ASM_WASM_MMU_H */
+diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
+--- a/arch/wasm/include/asm/mmu_context.h
++++ b/arch/wasm/include/asm/mmu_context.h
+@@ -26,6 +26,25 @@ static inline void destroy_context(struct mm_struct *mm)
+ 	kw_mm_release(mm);
+ }
+ 
++#define init_new_context init_new_context
++static inline int init_new_context(struct task_struct *tsk,
++				   struct mm_struct *mm)
++{
++	atomic_set(&mm->context.oracle_seq, 0);
++	mm->context.oracle_epoch = 0;
++	mm->context.oracle_flags = 0;
++	mm->context.oracle_ever_mt = 0;
++	mm->context.oracle_dirty = 1;
++	mm->context.oracle_ro_start = 0;
++	mm->context.oracle_ro_end = 0;
++	mm->context.oracle_stack_start = 0;
++	mm->context.oracle_stack_end = 0;
++	mm->context.oracle_brk_start = 0;
++	mm->context.oracle_brk_end = 0;
++	mm->context.oracle_total_vm = 0;
++	return 0;
++}
++
+ #include <asm-generic/mmu_context.h>
+ 
+ #endif /* _ASM_WASM_MMU_CONTEXT_H */
+diff --git a/arch/wasm/kernel/host_ext.c b/arch/wasm/kernel/host_ext.c
+--- a/arch/wasm/kernel/host_ext.c
++++ b/arch/wasm/kernel/host_ext.c
+@@ -26,6 +26,8 @@
+ #include <linux/notifier.h>
+ #include <linux/printk.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/rcupdate.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <asm/kw_host_ext.h>
+@@ -40,6 +42,7 @@ int wasm_driver_accel_op(struct kw_host_ext_desc *desc)
+ 	__unkernel_import(wasm_driver_accel_op);
+ 
+ u64 kw_host_ext_cap_mask;
++u32 kw_mm_oracle_epoch = 1U;
+ 
+ static struct kwdax_info kw_dax_boot_info;
+ static bool kw_dax_boot_valid;
+@@ -121,6 +124,7 @@ static int kw_host_ext_restored(struct notifier_block *nb,
+ 				unsigned long action, void *data)
+ {
+ 	WRITE_ONCE(kw_host_ext_cap_mask, kw_host_ext_probe_caps());
++	WRITE_ONCE(kw_mm_oracle_epoch, READ_ONCE(kw_mm_oracle_epoch) + 1U);
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -522,3 +526,354 @@ void kw_elf_notify_mm_exit(struct mm_struct *mm)
+ 		return;
+ 	kw_elf_send_event(KWACCEL_OP_ELF_UNMAP_NOTIFY, &ev);
+ }
++
++/* --------------------------------------------------------------------------
++ * Kernel-Informed VMA/MM Oracle with Exact Fallback (KWACCEL_CAP_MM_ORACLE)
++ * -------------------------------------------------------------------------- */
++
++#define KW_VMA_PERM_MASK	(VM_READ | VM_WRITE | VM_EXEC)
++#define KW_VMA_DATA_PERM_MASK	(VM_READ | VM_WRITE)
++#define KW_SUPERPAGE_16K_SHIFT	14
++
++static bool kw_mm_is_single_thread(const struct mm_struct *mm)
++{
++	if (!mm || mm == &init_mm)
++		return false;
++	if (READ_ONCE(mm->context.oracle_ever_mt))
++		return false;
++	if (atomic_read(&mm->mm_users) != 1)
++		return false;
++	if (current->mm == mm && current->signal &&
++	    READ_ONCE(current->signal->nr_threads) != 1)
++		return false;
++	return true;
++}
++
++static void kw_mm_oracle_send(const struct kw_mm_oracle_state *st)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_MM_ORACLE_UPDATE,
++		.in_sg_addr = (u64)(unsigned long)st,
++		.in_len = sizeof(*st),
++	};
++
++	wasm_driver_accel_op(&d);
++}
++
++static void kw_mm_oracle_build_locked(struct mm_struct *mm,
++				      struct kw_mm_oracle_state *st,
++				      bool force_not_st)
++{
++	struct vm_area_struct *vma, *prev = NULL;
++	struct file *exe_file = rcu_access_pointer(mm->exe_file);
++	unsigned long cur_ro_start = 0, cur_ro_end = 0;
++	unsigned long best_ro_start = 0, best_ro_end = 0;
++	unsigned long fallback_ro_start = 0, fallback_ro_end = 0;
++	unsigned long stack_start = 0, stack_end = 0;
++	unsigned long start_brk = mm->start_brk;
++	unsigned long brk = mm->brk;
++	unsigned long brk_start, brk_end;
++	bool homogeneous_16k = true;
++	bool has_rwx = false;
++	bool single_thread = !force_not_st && kw_mm_is_single_thread(mm);
++	u16 flags = 0;
++	VMA_ITERATOR(vmi, mm, 0);
++
++	for_each_vma(vmi, vma) {
++		unsigned long vstart = vma->vm_start;
++		unsigned long vend = vma->vm_end;
++		vm_flags_t vf = vma->vm_flags;
++
++		if (unlikely(vend <= vstart))
++			continue;
++
++		/*
++		 * Check 16 KiB superpage homogeneity: two mapped VMAs sharing
++		 * a 16 KiB superpage with differing permissions clear
++		 * KW_MM_F_HOMOGENEOUS_16K. Permit the kernel's adjacent
++		 * [vvar](RO) + [vdso](RX) pair whose data permissions match.
++		 */
++		if (homogeneous_16k && prev &&
++		    ((prev->vm_end - 1) >> KW_SUPERPAGE_16K_SHIFT) ==
++		    (vstart >> KW_SUPERPAGE_16K_SHIFT)) {
++			vm_flags_t pperm = prev->vm_flags & KW_VMA_PERM_MASK;
++			vm_flags_t vperm = vf & KW_VMA_PERM_MASK;
++
++			if (pperm != vperm) {
++				bool is_vvar_vdso =
++					mm->context.vdso &&
++					vstart == mm->context.vdso &&
++					prev->vm_end == vstart &&
++					(prev->vm_flags & KW_VMA_DATA_PERM_MASK) ==
++					(vf & KW_VMA_DATA_PERM_MASK);
++
++				if (!is_vvar_vdso)
++					homogeneous_16k = false;
++			}
++		}
++
++		/* Detect anonymous VM_WRITE|VM_EXEC (guest JIT) VMAs. */
++		if (!vma->vm_file &&
++		    (vf & (VM_WRITE | VM_EXEC)) == (VM_WRITE | VM_EXEC))
++			has_rwx = true;
++
++		/*
++		 * Primary read-only range [ro_start, ro_end): prefer the
++		 * largest contiguous private read-only span of mm->exe_file
++		 * (ELF .text/.rodata); fall back to any strictly immutable
++		 * (VM_READ && !VM_WRITE && !VM_MAYWRITE) user VMA.
++		 */
++		if ((vf & (VM_READ | VM_WRITE | VM_SHARED)) == VM_READ &&
++		    vma->vm_file && vma->vm_file == exe_file) {
++			if (cur_ro_end == vstart && cur_ro_end != 0) {
++				cur_ro_end = vend;
++			} else {
++				cur_ro_start = vstart;
++				cur_ro_end = vend;
++			}
++			if (cur_ro_end - cur_ro_start >
++			    best_ro_end - best_ro_start) {
++				best_ro_start = cur_ro_start;
++				best_ro_end = cur_ro_end;
++			}
++		} else {
++			cur_ro_start = 0;
++			cur_ro_end = 0;
++			if ((vf & (VM_READ | VM_WRITE | VM_MAYWRITE)) == VM_READ &&
++			    vstart != mm->context.vdso &&
++			    vstart != mm->context.sigpage &&
++			    (!mm->context.vdso ||
++			     vstart != mm->context.vdso - PAGE_SIZE)) {
++				if (vend - vstart >
++				    fallback_ro_end - fallback_ro_start) {
++					fallback_ro_start = vstart;
++					fallback_ro_end = vend;
++				}
++			}
++		}
++
++		/* Primary stack VMA [stack_start, stack_end). */
++		if (!stack_end &&
++		    ((vf & VM_GROWSDOWN) ||
++		     (mm->start_stack >= vstart && mm->start_stack < vend))) {
++			stack_start = vstart;
++			stack_end = vend;
++		}
++
++		prev = vma;
++	}
++
++	if (!best_ro_end && fallback_ro_end) {
++		best_ro_start = fallback_ro_start;
++		best_ro_end = fallback_ro_end;
++	}
++
++	brk_start = start_brk & PAGE_MASK;
++	brk_end = (brk > start_brk) ? PAGE_ALIGN(brk) : brk_start;
++
++	if (single_thread)
++		flags |= KW_MM_F_SINGLE_THREAD;
++	if (homogeneous_16k)
++		flags |= KW_MM_F_HOMOGENEOUS_16K;
++	if (has_rwx)
++		flags |= KW_MM_F_HAS_RWX;
++
++	memset(st, 0, sizeof(*st));
++	st->magic = KW_MM_ORACLE_MAGIC;
++	st->version = KW_MM_ORACLE_VERSION;
++	st->flags = flags;
++	st->mm_pgd = (u64)__pa(mm->pgd);
++	st->ro_start = best_ro_start;
++	st->stack_start = stack_start;
++	st->brk_start = brk_start;
++	st->ro_pages = (u32)min_t(unsigned long,
++				  (best_ro_end - best_ro_start) >> PAGE_SHIFT,
++				  U32_MAX);
++	st->stack_pages = (u32)min_t(unsigned long,
++				     (stack_end - stack_start) >> PAGE_SHIFT,
++				     U32_MAX);
++	st->brk_pages = (u32)min_t(unsigned long,
++				   (brk_end - brk_start) >> PAGE_SHIFT,
++				   U32_MAX);
++	st->total_vm_pages = (u32)min_t(unsigned long, mm->total_vm, U32_MAX);
++	st->pid = (u32)task_tgid_nr(current);
++}
++
++static void kw_mm_oracle_commit_and_send(struct mm_struct *mm,
++					 struct kw_mm_oracle_state *st,
++					 bool force)
++{
++	u32 cur_epoch = READ_ONCE(kw_mm_oracle_epoch);
++	u64 ro_end = st->ro_start + ((u64)st->ro_pages << PAGE_SHIFT);
++	u64 stack_end = st->stack_start + ((u64)st->stack_pages << PAGE_SHIFT);
++	u64 brk_end = st->brk_start + ((u64)st->brk_pages << PAGE_SHIFT);
++	bool changed;
++
++	changed = force ||
++		  READ_ONCE(mm->context.oracle_epoch) != cur_epoch ||
++		  READ_ONCE(mm->context.oracle_flags) != st->flags ||
++		  READ_ONCE(mm->context.oracle_ro_start) != st->ro_start ||
++		  READ_ONCE(mm->context.oracle_ro_end) != ro_end ||
++		  READ_ONCE(mm->context.oracle_stack_start) != st->stack_start ||
++		  READ_ONCE(mm->context.oracle_stack_end) != stack_end ||
++		  READ_ONCE(mm->context.oracle_brk_start) != st->brk_start ||
++		  READ_ONCE(mm->context.oracle_brk_end) != brk_end ||
++		  READ_ONCE(mm->context.oracle_total_vm) != st->total_vm_pages;
++
++	WRITE_ONCE(mm->context.oracle_flags, st->flags);
++	WRITE_ONCE(mm->context.oracle_ro_start, st->ro_start);
++	WRITE_ONCE(mm->context.oracle_ro_end, ro_end);
++	WRITE_ONCE(mm->context.oracle_stack_start, st->stack_start);
++	WRITE_ONCE(mm->context.oracle_stack_end, stack_end);
++	WRITE_ONCE(mm->context.oracle_brk_start, st->brk_start);
++	WRITE_ONCE(mm->context.oracle_brk_end, brk_end);
++	WRITE_ONCE(mm->context.oracle_total_vm, st->total_vm_pages);
++	WRITE_ONCE(mm->context.oracle_epoch, cur_epoch);
++	WRITE_ONCE(mm->context.oracle_dirty, 0);
++
++	if (!changed)
++		return;
++
++	st->seq = (u32)atomic_inc_return(&mm->context.oracle_seq);
++	kw_mm_oracle_send(st);
++}
++
++void kw_mm_oracle_notify_exec(struct mm_struct *mm)
++{
++	struct kw_mm_oracle_state st;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (!mm || mm == &init_mm || in_interrupt())
++		return;
++
++	mmap_read_lock(mm);
++	kw_mm_oracle_build_locked(mm, &st, false);
++	mmap_read_unlock(mm);
++	kw_mm_oracle_commit_and_send(mm, &st, true);
++}
++
++/*
++ * Exact single-thread fallback: invoked synchronously from copy_mm() on
++ * clone(CLONE_VM) BEFORE copy_thread() or wake_up_new_task() can let thread
++ * #2 execute.
++ */
++void kw_mm_oracle_on_clone_vm(struct mm_struct *mm, u64 clone_flags)
++{
++	struct kw_mm_oracle_state st;
++
++	if (!mm || mm == &init_mm)
++		return;
++
++	if (!(clone_flags & CLONE_VFORK))
++		WRITE_ONCE(mm->context.oracle_ever_mt, 1);
++
++	WRITE_ONCE(mm->context.oracle_flags,
++		   READ_ONCE(mm->context.oracle_flags) & ~KW_MM_F_SINGLE_THREAD);
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (in_interrupt())
++		return;
++
++	if (mmap_read_trylock(mm)) {
++		kw_mm_oracle_build_locked(mm, &st, true);
++		mmap_read_unlock(mm);
++		kw_mm_oracle_commit_and_send(mm, &st, true);
++		return;
++	}
++
++	/* Contended mmap_lock: synchronously push cached state with ST=0. */
++	memset(&st, 0, sizeof(st));
++	st.magic = KW_MM_ORACLE_MAGIC;
++	st.version = KW_MM_ORACLE_VERSION;
++	st.flags = READ_ONCE(mm->context.oracle_flags) & ~KW_MM_F_SINGLE_THREAD;
++	st.mm_pgd = (u64)__pa(mm->pgd);
++	st.ro_start = READ_ONCE(mm->context.oracle_ro_start);
++	st.ro_pages = (u32)min_t(u64,
++				 (READ_ONCE(mm->context.oracle_ro_end) - st.ro_start) >> PAGE_SHIFT,
++				 U32_MAX);
++	st.stack_start = READ_ONCE(mm->context.oracle_stack_start);
++	st.stack_pages = (u32)min_t(u64,
++				    (READ_ONCE(mm->context.oracle_stack_end) - st.stack_start) >> PAGE_SHIFT,
++				    U32_MAX);
++	st.brk_start = READ_ONCE(mm->context.oracle_brk_start);
++	st.brk_pages = (u32)min_t(u64,
++				  (READ_ONCE(mm->context.oracle_brk_end) - st.brk_start) >> PAGE_SHIFT,
++				  U32_MAX);
++	st.total_vm_pages = (u32)min_t(unsigned long, mm->total_vm, U32_MAX);
++	st.pid = (u32)task_tgid_nr(current);
++	st.seq = (u32)atomic_inc_return(&mm->context.oracle_seq);
++	WRITE_ONCE(mm->context.oracle_dirty, 1);
++	kw_mm_oracle_send(&st);
++}
++
++/*
++ * Exact mprotect fallback: invoked from mprotect_fixup() while mmap_write_lock
++ * is still held, immediately clearing KW_MM_F_HOMOGENEOUS_16K on non-16K splits,
++ * setting KW_MM_F_HAS_RWX on anonymous RWX, and updating [ro_start, ro_end).
++ */
++void kw_mm_oracle_on_mprotect(struct mm_struct *mm)
++{
++	struct kw_mm_oracle_state st;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (!mm || mm == &init_mm || in_interrupt())
++		return;
++
++	kw_mm_oracle_build_locked(mm, &st, false);
++	kw_mm_oracle_commit_and_send(mm, &st, false);
++}
++
++void kw_mm_oracle_on_vma_change(struct mm_struct *mm)
++{
++	struct kw_mm_oracle_state st;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (!mm || mm == &init_mm || in_interrupt())
++		return;
++
++	mmap_read_lock(mm);
++	kw_mm_oracle_build_locked(mm, &st, false);
++	mmap_read_unlock(mm);
++	kw_mm_oracle_commit_and_send(mm, &st, false);
++}
++
++/* Non-sleeping sync from user_mode_loop() on fork/vfork/stack-growth/restore. */
++void kw_mm_oracle_sync_slow(struct mm_struct *mm)
++{
++	struct kw_mm_oracle_state st;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (!mm || mm == &init_mm || in_interrupt())
++		return;
++
++	if (!mmap_read_trylock(mm))
++		return;
++	kw_mm_oracle_build_locked(mm, &st, false);
++	mmap_read_unlock(mm);
++	kw_mm_oracle_commit_and_send(mm, &st, false);
++}
++
++void kw_mm_oracle_mm_exit(struct mm_struct *mm)
++{
++	struct kw_mm_oracle_state st;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++		return;
++	if (!mm || mm == &init_mm)
++		return;
++
++	memset(&st, 0, sizeof(st));
++	st.magic = KW_MM_ORACLE_MAGIC;
++	st.version = KW_MM_ORACLE_VERSION;
++	st.flags = KW_MM_F_MM_EXIT;
++	st.mm_pgd = (u64)__pa(mm->pgd);
++	st.pid = (u32)task_tgid_nr(current);
++	st.seq = (u32)atomic_inc_return(&mm->context.oracle_seq);
++	kw_mm_oracle_send(&st);
++}
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -535,6 +535,7 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 		}
+ 	}
+ 	kw_elf_notify_exec(current->mm);
++	kw_mm_oracle_notify_exec(current->mm);
+ }
+ 
+ void show_regs(struct pt_regs *regs)
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -17,7 +17,9 @@
+ #include <linux/syscalls.h>
+ #include <asm/entry.h>
+ #include <asm/irq.h>
++#include <linux/sched/signal.h>
+ #include <asm/kw_emu.h>
++#include <asm/kw_host_ext.h>
+ #include <asm/kwcpu.h>
+ #include <asm/kwprof.h>
+ #include <asm/park.h>
+@@ -313,15 +315,23 @@ static u64 do_syscall(struct pt_regs *regs)
+ 			break;
+ 		case __NR_brk:
+ 			regs->user.x[0] = __wasm_sys_brk(regs);
++			if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++				kw_mm_oracle_on_vma_change(current->mm);
+ 			break;
+ 		case __NR_mmap:
+ 			regs->user.x[0] = __wasm_sys_mmap(regs);
++			if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++			    !IS_ERR_VALUE(regs->user.x[0]))
++				kw_mm_oracle_on_vma_change(current->mm);
+ 			break;
+ 		case __NR_mprotect:
+ 			regs->user.x[0] = __wasm_sys_mprotect(regs);
+ 			break;
+ 		case __NR_munmap:
+ 			regs->user.x[0] = __wasm_sys_munmap(regs);
++			if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++			    regs->user.x[0] == 0)
++				kw_mm_oracle_on_vma_change(current->mm);
+ 			break;
+ 		case __NR_futex:
+ 			regs->user.x[0] = __wasm_sys_futex(regs);
+@@ -348,6 +358,10 @@ static u64 do_syscall(struct pt_regs *regs)
+ 			if (nr >= 0 && nr < NR_syscalls) {
+ 				nr = array_index_nospec(nr, NR_syscalls);
+ 				regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
++				if (unlikely(nr == __NR_mremap) &&
++				    unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++				    !IS_ERR_VALUE(regs->user.x[0]))
++					kw_mm_oracle_on_vma_change(current->mm);
+ 			} else {
+ 				regs->user.x[0] = -ENOSYS;
+ 			}
+@@ -381,6 +395,9 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	do_user_page_fault(regs, addr, access);
++	if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++	    current->mm && addr < READ_ONCE(current->mm->context.oracle_stack_start))
++		WRITE_ONCE(current->mm->context.oracle_dirty, 1);
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode(regs);
+ }
+@@ -419,6 +436,23 @@ static u64 do_user_interrupt(struct pt_regs *regs, u32 *irqs_out)
+ 	return irqs ? 0 : now;
+ }
+ 
++static __always_inline void kw_mm_oracle_sync_user(struct mm_struct *mm)
++{
++	bool st;
++
++	if (unlikely(!mm))
++		return;
++	st = !READ_ONCE(mm->context.oracle_ever_mt) &&
++	     atomic_read(&mm->mm_users) == 1 &&
++	     (!current->signal || READ_ONCE(current->signal->nr_threads) == 1);
++	if (unlikely(READ_ONCE(mm->context.oracle_dirty) ||
++		     READ_ONCE(mm->context.oracle_epoch) !=
++		     READ_ONCE(kw_mm_oracle_epoch) ||
++		     st != !!(READ_ONCE(mm->context.oracle_flags) &
++			      KW_MM_F_SINGLE_THREAD)))
++		kw_mm_oracle_sync_slow(mm);
++}
++
+ void __noreturn user_mode_loop(struct pt_regs *regs)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+@@ -450,6 +484,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		 * the only call of kw_run() and nothing runs in between, so a
+ 		 * task switch, signal delivery or sigreturn need not clear it.
+ 		 */
++		if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)))
++			kw_mm_oracle_sync_user(current->mm);
++
+ 		kw_clear_reservation(cpu);
+ 
+ 		/*
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -534,6 +534,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 	kw_flush_mm(vma->vm_mm, start, end);
+ 	if ((vma->vm_flags & VM_EXEC) && end > start)
+ 		kw_elf_notify_unmap(vma->vm_mm, start, end - start);
++	if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++	    end > start) {
++		u64 ro_s = READ_ONCE(vma->vm_mm->context.oracle_ro_start);
++		u64 ro_e = READ_ONCE(vma->vm_mm->context.oracle_ro_end);
++
++		if (ro_e > ro_s && start < ro_e && end > ro_s)
++			WRITE_ONCE(vma->vm_mm->context.oracle_dirty, 1);
++	}
+ }
+ 
+ /*
+@@ -621,6 +629,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 	}
+ 	if ((vma->vm_flags & VM_EXEC) && end > start)
+ 		kw_elf_notify_unmap(vma->vm_mm, start, end - start);
++	if (unlikely(kw_host_ext_has_cap(KWACCEL_CAP_MM_ORACLE)) &&
++	    end > start) {
++		u64 ro_s = READ_ONCE(vma->vm_mm->context.oracle_ro_start);
++		u64 ro_e = READ_ONCE(vma->vm_mm->context.oracle_ro_end);
++
++		if (ro_e > ro_s && start < ro_e && end > ro_s)
++			WRITE_ONCE(vma->vm_mm->context.oracle_dirty, 1);
++	}
+ }
+ 
+ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+@@ -657,6 +673,7 @@ void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
+ void kw_mm_release(struct mm_struct *mm)
+ {
+ 	kw_elf_notify_mm_exit(mm);
++	kw_mm_oracle_mm_exit(mm);
+ #ifdef CONFIG_SMP
+ 	int self = get_cpu();
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -63,6 +63,9 @@
+ #include <linux/kthread.h>
+ #include <linux/task_io_accounting_ops.h>
+ #include <linux/rcupdate.h>
++#ifdef CONFIG_WASM
++#include <asm/kw_host_ext.h>
++#endif
+ #include <linux/ptrace.h>
+ #include <linux/mount.h>
+ #include <linux/audit.h>
+@@ -1582,6 +1585,9 @@ static int copy_mm(u64 clone_flags, struct task_struct *tsk)
+ 	if (clone_flags & CLONE_VM) {
+ 		mmget(oldmm);
+ 		mm = oldmm;
++#ifdef CONFIG_WASM
++		kw_mm_oracle_on_clone_vm(oldmm, clone_flags);
++#endif
+ 	} else {
+ 		mm = dup_mm(tsk, current->mm);
+ 		if (!mm)
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -35,6 +35,9 @@
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
+ #include <asm/tlb.h>
++#ifdef CONFIG_WASM
++#include <asm/kw_host_ext.h>
++#endif
+ 
+ #include "internal.h"
+ 
+@@ -856,6 +859,9 @@ mprotect_fixup(struct vma_iterator *vmi, struct mmu_gather *tlb,
+ 	vm_stat_account(mm, vma_flags_to_legacy(old_vma_flags), -nrpages);
+ 	newflags = vma_flags_to_legacy(new_vma_flags);
+ 	vm_stat_account(mm, newflags, nrpages);
++#ifdef CONFIG_WASM
++	kw_mm_oracle_on_mprotect(mm);
++#endif
+ 	perf_event_mmap(vma);
+ 	return 0;
+ 

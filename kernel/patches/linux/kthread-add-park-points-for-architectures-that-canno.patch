@@ -40,20 +40,22 @@ task resumes: for drivers whose host side did not survive.
 
 Without CONFIG_KW_PARK all helpers are empty inlines.
 ---
- drivers/base/devtmpfs.c       | 10 +++++
+ drivers/base/devtmpfs.c       | 10 ++++
  drivers/tty/hvc/hvc_console.c |  2 +
  fs/ext4/super.c               |  4 ++
- fs/jbd2/journal.c             | 25 +++++++++--
- include/linux/kw_park.h       | 80 +++++++++++++++++++++++++++++++++++
+ fs/jbd2/journal.c             | 25 ++++++++--
+ include/linux/kw_park.h       | 91 +++++++++++++++++++++++++++++++++++
+ io_uring/io-wq.c              |  8 ++-
+ io_uring/sqpoll.c             | 32 ++++++++++--
  kernel/kthread.c              | 11 +++++
- kernel/rcu/tree.c             | 32 +++++++++++---
- kernel/sched/psi.c            | 21 ++++++---
+ kernel/rcu/tree.c             | 32 ++++++++++--
+ kernel/sched/psi.c            | 21 ++++++--
  kernel/smpboot.c              |  2 +
  kernel/workqueue.c            |  4 ++
- mm/compaction.c               | 23 ++++++++--
- mm/oom_kill.c                 |  5 ++-
- mm/vmscan.c                   | 19 ++++++++-
- 13 files changed, 218 insertions(+), 20 deletions(-)
+ mm/compaction.c               | 23 +++++++--
+ mm/oom_kill.c                 |  5 +-
+ mm/vmscan.c                   | 19 +++++++-
+ 15 files changed, 263 insertions(+), 26 deletions(-)
  create mode 100644 include/linux/kw_park.h
 
 diff --git a/drivers/base/devtmpfs.c b/drivers/base/devtmpfs.c
@@ -195,7 +197,7 @@ diff --git a/include/linux/kw_park.h b/include/linux/kw_park.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/kw_park.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,91 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Park points (CONFIG_KW_PARK).
@@ -225,6 +227,7 @@ new file mode 100644
 +extern int kw_park_kthreads;
 +
 +void kw_park_kthread(int (*fn)(void *), void *arg);
++void kw_park_user_worker(int (*fn)(void *), void *arg);
 +
 +/*
 + * Called after a snapshot was restored into a new host instance, before
@@ -259,6 +262,12 @@ new file mode 100644
 +	if (kw_park_pending())
 +		kw_park_kthread(fn, arg);
 +}
++
++static inline void kw_park_user_worker_point(int (*fn)(void *), void *arg)
++{
++	if (kw_park_users_pending())
++		kw_park_user_worker(fn, arg);
++}
 +#else
 +static inline bool kw_park_pending(void)
 +{
@@ -269,6 +278,10 @@ new file mode 100644
 +{
 +}
 +
++static inline void kw_park_user_worker_point(int (*fn)(void *), void *arg)
++{
++}
++
 +static inline int kw_park_register_restore_notifier(struct notifier_block *nb)
 +{
 +	return 0;
@@ -276,6 +289,119 @@ new file mode 100644
 +#endif
 +
 +#endif /* _LINUX_KW_PARK_H */
+diff --git a/io_uring/io-wq.c b/io_uring/io-wq.c
+--- a/io_uring/io-wq.c
++++ b/io_uring/io-wq.c
+@@ -6,6 +6,7 @@
+  *
+  */
+ #include <linux/kernel.h>
++#include <linux/kw_park.h>
+ #include <linux/init.h>
+ #include <linux/errno.h>
+ #include <linux/sched/signal.h>
+@@ -808,7 +809,8 @@ static int io_wq_worker(void *data)
+ 		 * others rely on, and io_worker_exit() would cancel it.
+ 		 */
+ 		if (((last_timeout && (exit_mask || acct->nr_workers > 1)) ||
+-		     test_bit(IO_WQ_BIT_EXIT_ON_IDLE, &wq->state)) &&
++		     test_bit(IO_WQ_BIT_EXIT_ON_IDLE, &wq->state) ||
++		     kw_park_users_pending()) &&
+ 		    !test_bit(0, &worker->create_state)) {
+ 			acct->nr_workers--;
+ 			if (test_and_clear_bit(IO_WORKER_F_FREE, &worker->flags))
+@@ -839,6 +841,10 @@ static int io_wq_worker(void *data)
+ 			continue;
+ 		}
+ 		ret = schedule_timeout(WORKER_IDLE_TIMEOUT);
++		if (kw_park_users_pending()) {
++			clear_notify_signal();
++			continue;
++		}
+ 		if (signal_pending(current)) {
+ 			struct ksignal ksig;
+ 
+diff --git a/io_uring/sqpoll.c b/io_uring/sqpoll.c
+--- a/io_uring/sqpoll.c
++++ b/io_uring/sqpoll.c
+@@ -4,6 +4,7 @@
+  * ring, offloading submissions from the application to a kernel thread.
+  */
+ #include <linux/kernel.h>
++#include <linux/kw_park.h>
+ #include <linux/errno.h>
+ #include <linux/file.h>
+ #include <linux/mm.h>
+@@ -300,13 +301,12 @@ static bool io_sq_tw_pending(void)
+ 	return !mpscq_empty(&tctx->task_list);
+ }
+ 
++static int io_sq_thread_loop(void *data);
++
+ static int io_sq_thread(void *data)
+ {
+ 	struct io_sq_data *sqd = data;
+-	struct io_ring_ctx *ctx;
+-	unsigned long timeout = 0;
+ 	char buf[TASK_COMM_LEN] = {};
+-	DEFINE_WAIT(wait);
+ 
+ 	/* offload context creation failed, just exit */
+ 	if (!current->io_uring) {
+@@ -338,6 +338,19 @@ static int io_sq_thread(void *data)
+ 	audit_uring_entry(IORING_OP_NOP);
+ 	audit_uring_exit(true, 0);
+ 
++	return io_sq_thread_loop(sqd);
++err_out:
++	io_sq_data_release(sqd);
++	do_exit(0);
++}
++
++static int io_sq_thread_loop(void *data)
++{
++	struct io_sq_data *sqd = data;
++	struct io_ring_ctx *ctx;
++	unsigned long timeout = 0;
++	DEFINE_WAIT(wait);
++
+ 	mutex_lock(&sqd->lock);
+ 	while (1) {
+ 		bool cap_entries, sqt_spin = false;
+@@ -390,6 +403,15 @@ static int io_sq_thread(void *data)
+ 
+ 		io_sq_update_worktime(sqd, &ist);
+ 
++		if (kw_park_users_pending()) {
++			clear_notify_signal();
++			mutex_unlock(&sqd->lock);
++			kw_park_user_worker_point(io_sq_thread_loop, sqd);
++			mutex_lock(&sqd->lock);
++			sqd->sq_cpu = raw_smp_processor_id();
++			continue;
++		}
++
+ 		if (sqt_spin || !time_after(jiffies, timeout)) {
+ 			if (sqt_spin)
+ 				timeout = jiffies + sqd->sq_thread_idle;
+@@ -403,7 +425,8 @@ static int io_sq_thread(void *data)
+ 		}
+ 
+ 		prepare_to_wait(&sqd->wait, &wait, TASK_INTERRUPTIBLE);
+-		if (!io_sqd_events_pending(sqd) && !io_sq_tw_pending()) {
++		if (!io_sqd_events_pending(sqd) && !io_sq_tw_pending() &&
++		    !kw_park_users_pending()) {
+ 			bool needs_sched = true;
+ 
+ 			list_for_each_entry(ctx, &sqd->ctx_list, sqd_list) {
+@@ -466,7 +489,6 @@ static int io_sq_thread(void *data)
+ 		atomic_or(IORING_SQ_NEED_WAKEUP, &ctx->rings->sq_flags);
+ 	io_run_task_work();
+ 	mutex_unlock(&sqd->lock);
+-err_out:
+ 	io_sq_data_release(sqd);
+ 	do_exit(0);
+ }
 diff --git a/kernel/kthread.c b/kernel/kthread.c
 --- a/kernel/kthread.c
 +++ b/kernel/kthread.c

@@ -30,8 +30,8 @@ restore notifiers and resumes the tasks.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/park.h |   74 ++
- arch/wasm/kernel/park.c      | 1351 ++++++++++++++++++++++++++++++++++
- 2 files changed, 1425 insertions(+)
+ arch/wasm/kernel/park.c      | 1363 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 1437 insertions(+)
  create mode 100644 arch/wasm/include/asm/park.h
  create mode 100644 arch/wasm/kernel/park.c
 
@@ -118,7 +118,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1351 @@
+@@ -0,0 +1,1363 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -402,7 +402,7 @@ new file mode 100644
 +		 * with the barrier between kw_park_abort()'s clear and scan.
 +		 */
 +		smp_mb();
-+		if (!READ_ONCE(*(fn ? &kw_park_kthreads : &kw_park_users))) {
++		if (!READ_ONCE(*((current->flags & PF_KTHREAD) ? &kw_park_kthreads : &kw_park_users))) {
 +			cmpxchg(&th->park_state, KW_PARK_PARKED, KW_PARK_NONE);
 +			return;
 +		}
@@ -446,6 +446,14 @@ new file mode 100644
 +}
 +EXPORT_SYMBOL_GPL(kw_park_kthread);
 +
++void kw_park_user_worker(int (*fn)(void *), void *arg)
++{
++	if (WARN_ON_ONCE(!(current->flags & PF_USER_WORKER) || !fn))
++		return;
++	kw_park_self(fn, arg);
++}
++EXPORT_SYMBOL_GPL(kw_park_user_worker);
++
 +/*
 + * __ret_from_fork() of a parked task: KW_PARK_RESUMING, or KW_PARK_PARKED
 + * for one woken after a restore before kwparkd resumed everything (a timer,
@@ -486,8 +494,11 @@ new file mode 100644
 +	th->park_arg = NULL;
 +	WRITE_ONCE(th->park_state, KW_PARK_NONE);
 +
-+	if (fn)
-+		kthread_exit(fn(arg));
++	if (fn) {
++		if (current->flags & PF_KTHREAD)
++			kthread_exit(fn(arg));
++		do_exit(fn(arg));
++	}
 +
 +	/* Signals that arrived while parked are delivered here. */
 +	local_irq_disable();
@@ -631,6 +642,7 @@ new file mode 100644
 +static void kw_park_drop_fn(struct work_struct *work)
 +{
 +	drop_caches(3);
++	kw_balloon_notify();
 +	WRITE_ONCE(kw_park_dropping, false);
 +	wake_up(&kw_park_wait);
 +}

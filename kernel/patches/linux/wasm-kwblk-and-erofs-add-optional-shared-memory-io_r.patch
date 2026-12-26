@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 11:23:57 +0000
+Subject: [PATCH] wasm: kwblk and erofs, add optional shared-memory io_ring and
+ F_DAX_RO support
+
+Add two opt-in, zero-new-import capabilities to drivers/block/kwblk.c and
+fs/erofs/data.c:
+
+1. Shared-memory SQ/CQ I/O ring (ring_id = 0, 64x64 single 4 KiB page):
+   When the host advertises KWACCEL_CAP_IO_RING (or KWBLK_F_IO_RING),
+   kwblk registers a 3,712-byte 128-byte-aligned ring via
+   kw_io_ring_register() and batches single-segment CPU 0 blk-mq requests
+   until bd->last, ring full, or ->commit_rqs(), amortizing up to 64 block
+   requests into a single kw_io_ring_kick() crossing and reaping CQEs with
+   VirtIO event_idx IRQ suppression on WASM_IRQ_IO_RING (IRQF_SHARED).
+
+2. Read-only DAX direct window (KWBLK_F_DAX_RO = 1 << 6):
+   When a read-only disk advertises KWBLK_F_DAX_RO and the host offers
+   KWACCEL_CAP_DAX_RO, kwblk binds the disk via kw_dax_bind_blk(), serves
+   direct reads from the host's hardware-enforced PROT_READ MAP_SHARED
+   window (either flat direct_base or slotted LRU via kw_dax_map()),
+   disables speculative guest page-cache read-ahead (ra_pages = 0), and
+   exports kwblk_bdev_has_dax_ro() / kwblk_dax_copy_to_iter() in
+   include/linux/kw_dax_ro.h so erofs_file_read_iter() can serve
+   uncompressed read-only EROFS reads directly out of the host DAX window
+   without allocating duplicate guest page-cache folios.
+
+When neither capability is advertised (js/core/kernel.ts or older hosts),
+kwblk and erofs allocate zero ring/DAX structures and execute their
+existing paths unchanged.
+---
+ drivers/block/kwblk.c     | 468 +++++++++++++++++++++++++++++++++++++-
+ fs/erofs/data.c           |  81 +++++++
+ include/linux/kw_dax_ro.h |  40 ++++
+ 3 files changed, 582 insertions(+), 7 deletions(-)
+ create mode 100644 include/linux/kw_dax_ro.h
+
+diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
+--- a/drivers/block/kwblk.c
++++ b/drivers/block/kwblk.c
+@@ -44,19 +44,25 @@
+ 
+ #include <linux/blk-mq.h>
+ #include <linux/blkdev.h>
++#include <linux/backing-dev.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
++#include <linux/kw_dax_ro.h>
+ #include <linux/kw_park.h>
+ #include <linux/module.h>
+ #include <linux/notifier.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uio.h>
+ #include <asm/irq.h>
++#include <asm/kw_host_ext.h>
++#include <asm/kw_io_ring.h>
+ #include <asm/wasm.h>
+ 
+ #define KWBLK_MAX_DEVS		16
+ #define KWBLK_MINORS		16
+ #define KWBLK_MAX_SEGS		128
+-#define KWBLK_QUEUE_DEPTH	32
++#define KWBLK_QUEUE_DEPTH	64
+ 
+ /* Shared with the host (js/core/block.ts); little-endian, packed. */
+ enum {
+@@ -73,6 +79,8 @@ enum {
+ #define KWBLK_F_WRITE_ZEROES	(1U << 3)	/* accepts write-zeroes */
+ #define KWBLK_F_ANY_CPU		(1U << 4)	/* reads may be submitted on any CPU */
+ #define KWBLK_F_ANY_CPU_RW	(1U << 5)	/* all ops may be submitted on any CPU */
++#define KWBLK_F_DAX_RO		(1U << 6)	/* read-only DAX window available */
++#define KWBLK_F_IO_RING		(1U << 7)	/* shared-memory io_ring available */
+ 
+ /* wasm_driver_block_submit() on a CPU other than 0: not served there, send it to CPU 0. */
+ #define KWBLK_SUBMIT_DEFER	2
+@@ -111,12 +119,408 @@ struct kwblk_dev {
+ 	struct kwblk_info info;
+ 	struct blk_mq_tag_set tag_set;
+ 	struct gendisk *disk;
++	/* Optional read-only DAX backing (KWBLK_F_DAX_RO). */
++	bool dax_active;
++	u32 dax_fd_id;
++	u64 dax_direct_base;	/* non-zero if whole RO image flat-mapped in memory 0 */
+ };
+ 
+ static int kwblk_major;
+ static unsigned int kwblk_ndevs;
+ static struct kwblk_dev *kwblk_devs[KWBLK_MAX_DEVS];
+ 
++/* Optional shared-memory SQ/CQ ring (ring_id = 0, single 4 KiB page, CPU 0). */
++struct kwblk_ring {
++	struct kw_io_ring_ctrl *ctrl;
++	u32 sq_tail;
++	u32 cq_head;
++	u32 staged;
++	bool active;
++	bool irq_bound;
++};
++
++extern unsigned long memory_start;
++extern unsigned long memory_end;
++
++static struct kwblk_ring kwblk_ring;
++static struct kwdax_info kwblk_dax_info;
++static bool kwblk_dax_ready;
++static DEFINE_SPINLOCK(kwblk_dax_lock);
++
++static bool kwblk_dax_validate_direct_base(u64 base, u64 size)
++{
++	u64 end;
++
++	if (!base)
++		return true;
++	if (!size)
++		return false;
++	end = base + size;
++	if (end < base || end > (u64)U32_MAX)
++		return false;
++	return base >= (u64)memory_start && end <= (u64)memory_end;
++}
++
++static void kwblk_dax_try_bind(struct kwblk_dev *kd, u32 flags)
++{
++	u32 fd_id = 0;
++	u64 direct_base = 0;
++
++	kd->dax_active = false;
++	kd->dax_fd_id = 0;
++	kd->dax_direct_base = 0;
++
++	if ((flags & (KWBLK_F_RO | KWBLK_F_DAX_RO)) != (KWBLK_F_RO | KWBLK_F_DAX_RO))
++		return;
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO))
++		return;
++	if (kw_dax_bind_blk(kd->index, &fd_id, &direct_base) != 0)
++		return;
++	if (direct_base) {
++		if (!kwblk_dax_validate_direct_base(direct_base, kd->info.size)) {
++			pr_warn("kwblk: %s: rejecting out-of-range DAX direct base %#llx (size %llu)\n",
++				kd->disk ? kd->disk->disk_name : "wd?",
++				direct_base, kd->info.size);
++			return;
++		}
++	} else if (!kwblk_dax_ready) {
++		return;
++	}
++
++	kd->dax_fd_id = fd_id;
++	kd->dax_direct_base = direct_base;
++	kd->dax_active = true;
++}
++
++static bool kwblk_dax_read_direct(const struct kwblk_dev *kd, u64 byte_off,
++				  void *dst, size_t len)
++{
++	u64 end;
++
++	if (!kd->dax_active || !len)
++		return false;
++	if (byte_off > kd->info.size || len > kd->info.size - byte_off)
++		return false;
++	end = byte_off + len;
++	if (end < byte_off)
++		return false;
++
++	/* Flat RO DAX window: direct memcpy from hardware-PROT_READ memory 0. */
++	if (kd->dax_direct_base) {
++		memcpy(dst, (const void *)(unsigned long)(kd->dax_direct_base + byte_off), len);
++		return true;
++	}
++
++	/* Slotted LRU DAX aperture via KWACCEL_OP_DAX_MAP. */
++	if (!kwblk_dax_ready)
++		return false;
++
++	while (len) {
++		u64 slot_mask = ~((u64)kwblk_dax_info.slot_bytes - 1);
++		u64 aligned_off = byte_off & slot_mask;
++		u32 in_slot = (u32)(byte_off - aligned_off);
++		u32 map_len = (u32)min_t(u64, kwblk_dax_info.slot_bytes,
++					 kd->info.size - aligned_off);
++		u32 chunk = (u32)min_t(size_t, len, map_len - in_slot);
++		u64 slot_linear = 0;
++		unsigned long flags;
++		int slot;
++
++		spin_lock_irqsave(&kwblk_dax_lock, flags);
++		slot = kw_dax_map(KWDAX_SLOT_AUTO, kd->dax_fd_id, aligned_off,
++				  map_len, &slot_linear);
++		if (slot >= 0) {
++			if (!slot_linear)
++				slot_linear = kwblk_dax_info.base_addr +
++					      (u64)slot * kwblk_dax_info.slot_bytes;
++			memcpy(dst, (const void *)(unsigned long)(slot_linear + in_slot),
++			       chunk);
++		}
++		spin_unlock_irqrestore(&kwblk_dax_lock, flags);
++		if (slot < 0)
++			return false;
++
++		dst = (u8 *)dst + chunk;
++		byte_off += chunk;
++		len -= chunk;
++	}
++	return true;
++}
++
++bool kwblk_bdev_has_dax_ro(struct block_device *bdev)
++{
++	struct kwblk_dev *kd;
++
++	if (!bdev || !bdev->bd_disk || bdev->bd_disk->major != kwblk_major)
++		return false;
++	kd = bdev->bd_disk->private_data;
++	return kd && kd->dax_active;
++}
++
++ssize_t kwblk_dax_read_bytes(struct block_device *bdev, u64 byte_off,
++			     void *dst, size_t len)
++{
++	struct kwblk_dev *kd;
++
++	if (!bdev || !bdev->bd_disk || bdev->bd_disk->major != kwblk_major)
++		return -ENODEV;
++	kd = bdev->bd_disk->private_data;
++	if (!kd || !kd->dax_active)
++		return -EOPNOTSUPP;
++	if (!kwblk_dax_read_direct(kd, byte_off, dst, len))
++		return -EIO;
++	return (ssize_t)len;
++}
++
++/*
++ * Copy read-only bytes directly from the host's hardware-PROT_READ DAX window
++ * into user @to without allocating guest page-cache folios in memory 0.
++ */
++ssize_t kwblk_dax_copy_to_iter(struct block_device *bdev, u64 byte_off,
++			       size_t len, struct iov_iter *to)
++{
++	struct kwblk_dev *kd;
++	size_t copied = 0;
++
++	if (!bdev || !bdev->bd_disk || bdev->bd_disk->major != kwblk_major)
++		return -ENODEV;
++	kd = bdev->bd_disk->private_data;
++	if (!kd || !kd->dax_active)
++		return -EOPNOTSUPP;
++	if (!len)
++		return 0;
++	if (byte_off > kd->info.size || len > kd->info.size - byte_off)
++		return -ERANGE;
++
++	if (kd->dax_direct_base) {
++		size_t n = copy_to_iter(
++			(const void *)(unsigned long)(kd->dax_direct_base + byte_off),
++			len, to);
++		return n ? (ssize_t)n : -EFAULT;
++	}
++
++	if (!kwblk_dax_ready)
++		return -EOPNOTSUPP;
++
++	while (len) {
++		u64 slot_mask = ~((u64)kwblk_dax_info.slot_bytes - 1);
++		u64 aligned_off = byte_off & slot_mask;
++		u32 in_slot = (u32)(byte_off - aligned_off);
++		u32 map_len = (u32)min_t(u64, kwblk_dax_info.slot_bytes,
++					 kd->info.size - aligned_off);
++		u32 chunk = (u32)min_t(size_t, len, map_len - in_slot);
++		u64 slot_linear = 0;
++		unsigned long flags;
++		size_t n;
++		int slot;
++
++		/*
++		 * Pin slot via host DAX map, bounce in 4 KiB pieces if needed,
++		 * or copy straight to user iter outside spinlock. Because
++		 * copy_to_iter may fault user pages, copy through a small
++		 * per-chunk stack buffer only when slotted; flat direct_base
++		 * above copies with zero bounce.
++		 */
++		u8 bounce[512];
++		u32 step = min_t(u32, chunk, sizeof(bounce));
++
++		spin_lock_irqsave(&kwblk_dax_lock, flags);
++		slot = kw_dax_map(KWDAX_SLOT_AUTO, kd->dax_fd_id, aligned_off,
++				  map_len, &slot_linear);
++		if (slot >= 0) {
++			if (!slot_linear)
++				slot_linear = kwblk_dax_info.base_addr +
++					      (u64)slot * kwblk_dax_info.slot_bytes;
++			memcpy(bounce, (const void *)(unsigned long)(slot_linear + in_slot),
++			       step);
++		}
++		spin_unlock_irqrestore(&kwblk_dax_lock, flags);
++		if (slot < 0)
++			return copied ? (ssize_t)copied : -EIO;
++
++		n = copy_to_iter(bounce, step, to);
++		copied += n;
++		if (n < step)
++			return copied ? (ssize_t)copied : -EFAULT;
++		byte_off += step;
++		len -= step;
++	}
++	return (ssize_t)copied;
++}
++
++static u8 kwblk_op_to_ioring(u32 op)
++{
++	switch (op) {
++	case KWBLK_OP_READ:
++		return KW_IORING_OP_BLK_READ;
++	case KWBLK_OP_WRITE:
++		return KW_IORING_OP_BLK_WRITE;
++	case KWBLK_OP_FLUSH:
++		return KW_IORING_OP_BLK_FLUSH;
++	case KWBLK_OP_DISCARD:
++		return KW_IORING_OP_BLK_DISCARD;
++	case KWBLK_OP_WRITE_ZEROES:
++		return KW_IORING_OP_BLK_WRITE_ZEROES;
++	default:
++		return KW_IORING_OP_NOP;
++	}
++}
++
++static bool kwblk_ring_reap(void)
++{
++	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	struct kw_io_cqe *cqes;
++	u32 tail, head;
++	bool any = false;
++
++	if (!kwblk_ring.active || !ctrl)
++		return false;
++
++	cqes = kw_io_ring_cqes(ctrl);
++	head = kwblk_ring.cq_head;
++	tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++
++	while (head != tail) {
++		struct kw_io_cqe cqe = cqes[head & ctrl->hdr.cq_mask];
++		struct request *rq = (struct request *)(unsigned long)cqe.user_data;
++		int err = cqe.res < 0 ? cqe.res : 0;
++
++		head++;
++		if (rq)
++			blk_mq_end_request(rq, errno_to_blk_status(err));
++		any = true;
++	}
++
++	if (any) {
++		kwblk_ring.cq_head = head;
++		__atomic_store_n(&ctrl->cq.head, head, __ATOMIC_RELEASE);
++	}
++	return any;
++}
++
++static void kwblk_ring_flush(void)
++{
++	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	unsigned long flags;
++
++	if (!kwblk_ring.active || !kwblk_ring.staged)
++		return;
++	local_irq_save(flags);
++	if (kwblk_ring.staged) {
++		kwblk_ring.staged = 0;
++		if (kw_io_ring_submit_need_kick(ctrl, kwblk_ring.sq_tail))
++			kw_io_ring_kick(KW_IO_RING_ID_BLOCK, 0);
++		kwblk_ring_reap();
++	}
++	local_irq_restore(flags);
++}
++
++static bool kwblk_ring_try_stage(struct request *rq, const struct kwblk_req *req,
++				 bool flush_now)
++{
++	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	struct kw_io_sqe *sqe;
++	unsigned long flags;
++	u32 head, used;
++
++	if (!kwblk_ring.active || req->nr_segs > 1)
++		return false;
++
++	local_irq_save(flags);
++	head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++	used = (u32)(kwblk_ring.sq_tail - head);
++	if (used >= ctrl->hdr.sq_cap) {
++		if (kwblk_ring.staged) {
++			kwblk_ring.staged = 0;
++			if (kw_io_ring_submit_need_kick(ctrl, kwblk_ring.sq_tail))
++				kw_io_ring_kick(KW_IO_RING_ID_BLOCK, 0);
++			kwblk_ring_reap();
++		}
++		head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++		used = (u32)(kwblk_ring.sq_tail - head);
++		if (used >= ctrl->hdr.sq_cap) {
++			local_irq_restore(flags);
++			return false;
++		}
++	}
++
++	sqe = &kw_io_ring_sqes(ctrl)[kwblk_ring.sq_tail & ctrl->hdr.sq_mask];
++	sqe->opcode = kwblk_op_to_ioring(req->op);
++	sqe->flags = KW_IORING_SQE_F_OFFSET_SECTORS;
++	sqe->dev_id = (u16)req->dev;
++	sqe->len = (u32)req->bytes;
++	sqe->user_data = (u64)(unsigned long)rq;
++	sqe->guest_addr = req->nr_segs ? req->segs[0].addr : 0ULL;
++	sqe->offset_or_port = req->sector;
++
++	kwblk_ring.sq_tail++;
++	kwblk_ring.staged++;
++	if (flush_now || kwblk_ring.staged >= KW_IO_RING_MAX_BATCH) {
++		kwblk_ring.staged = 0;
++		if (kw_io_ring_submit_need_kick(ctrl, kwblk_ring.sq_tail))
++			kw_io_ring_kick(KW_IO_RING_ID_BLOCK, 0);
++		kwblk_ring_reap();
++	}
++	local_irq_restore(flags);
++	return true;
++}
++
++static irqreturn_t kwblk_ring_irq(int irq, void *dev_id)
++{
++	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	bool any;
++
++	if (!kwblk_ring.active || !ctrl)
++		return IRQ_NONE;
++
++	any = kwblk_ring_reap();
++	if (!kw_io_ring_cq_arm_event_idx(ctrl, kwblk_ring.cq_head, kwblk_ring.cq_head))
++		any |= kwblk_ring_reap();
++	return any ? IRQ_HANDLED : IRQ_NONE;
++}
++
++static void kwblk_ring_setup(void)
++{
++	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING)) {
++		kwblk_ring.active = false;
++		return;
++	}
++	if (!kwblk_ring.irq_bound) {
++		if (request_irq(WASM_IRQ_IO_RING, kwblk_ring_irq, IRQF_SHARED,
++				"kwblk-ring", &kwblk_ring)) {
++			kwblk_ring.active = false;
++			return;
++		}
++		kwblk_ring.irq_bound = true;
++	}
++	if (!ctrl) {
++		ctrl = (struct kw_io_ring_ctrl *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
++		if (!ctrl)
++			return;
++		kwblk_ring.ctrl = ctrl;
++	} else {
++		memset(ctrl, 0, PAGE_SIZE);
++	}
++	kwblk_ring.sq_tail = 0;
++	kwblk_ring.cq_head = 0;
++	kwblk_ring.staged = 0;
++	if (kw_io_ring_init_ctrl(ctrl, KW_IO_RING_MIN_CAP, KW_IO_RING_MIN_CAP,
++				 KW_IO_RING_F_BLOCK | KW_IO_RING_F_IRQ_SUPPRESS) < 0)
++		return;
++	rc = kw_io_ring_register((u64)(unsigned long)ctrl, ctrl->hdr.region_bytes,
++				 KW_IO_RING_ID_BLOCK, ctrl->hdr.features);
++	if (rc < 0) {
++		kwblk_ring.active = false;
++		return;
++	}
++	kwblk_ring.active = true;
++	pr_info("kwblk: shared-memory io_ring active (64x64, %u B)\n",
++		ctrl->hdr.region_bytes);
++}
++
+ /* Hand @rq to the host, or end it if the host finished it at once. */
+ static void kwblk_submit(struct request *rq)
+ {
+@@ -219,6 +623,24 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	req->nr_segs = n;
+ 
+ 	blk_mq_start_request(rq);
++
++	/* Zero-double-cache DAX RO fast path for read-only disks (e.g. erofs). */
++	if (req->op == KWBLK_OP_READ && kd->dax_active) {
++		u64 off = req->sector << SECTOR_SHIFT;
++		unsigned int i;
++		bool ok = true;
++
++		for (i = 0; i < n && ok; i++) {
++			ok = kwblk_dax_read_direct(kd, off,
++						   (void *)(unsigned long)req->segs[i].addr,
++						   req->segs[i].len);
++			off += req->segs[i].len;
++		}
++		if (ok) {
++			blk_mq_end_request(rq, BLK_STS_OK);
++			return BLK_STS_OK;
++		}
++	}
+ #ifdef CONFIG_SMP
+ 	if (smp_processor_id()) {
+ 		/* KWBLK_F_ANY_CPU_RW (all ops) or KWBLK_F_ANY_CPU (reads). */
+@@ -239,10 +661,21 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	/* Behind the requests that wait for CPU 0. */
+ 	kwblk_submit_pending();
+ #endif
++	if (kwblk_ring_try_stage(rq, req, bd->last))
++		return BLK_STS_OK;
+ 	kwblk_submit(rq);
+ 	return BLK_STS_OK;
+ }
+ 
++static void kwblk_commit_rqs(struct blk_mq_hw_ctx *hctx)
++{
++#ifdef CONFIG_SMP
++	if (smp_processor_id())
++		return;
++#endif
++	kwblk_ring_flush();
++}
++
+ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ {
+ 	struct kwblk_req *req;
+@@ -262,6 +695,7 @@ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ 
+ static const struct blk_mq_ops kwblk_mq_ops = {
+ 	.queue_rq	= kwblk_queue_rq,
++	.commit_rqs	= kwblk_commit_rqs,
+ };
+ 
+ static const struct block_device_operations kwblk_fops = {
+@@ -321,16 +755,21 @@ static int __init kwblk_add(u32 index, const struct kwblk_info *info)
+ 	set_capacity(kd->disk, info->size >> SECTOR_SHIFT);
+ 	if (info->flags & KWBLK_F_RO)
+ 		set_disk_ro(kd->disk, true);
++	kwblk_dax_try_bind(kd, info->flags);
++	if (kd->dax_active)
++		/* Suppress speculative guest page-cache read-ahead on DAX RO disks. */
++		kd->disk->bdi->ra_pages = 0;
+ 
+ 	err = add_disk(kd->disk);
+ 	if (err)
+ 		goto out_disk;
+ 	kwblk_devs[index] = kd;
+ 
+-	pr_info("kwblk: %s: %llu MiB%s%s%s\n", kd->disk->disk_name,
++	pr_info("kwblk: %s: %llu MiB%s%s%s%s\n", kd->disk->disk_name,
+ 		info->size >> 20, info->flags & KWBLK_F_RO ? ", ro" : "",
+ 		info->flags & KWBLK_F_FLUSH ? ", flush" : "",
+-		info->flags & KWBLK_F_DISCARD ? ", discard" : "");
++		info->flags & KWBLK_F_DISCARD ? ", discard" : "",
++		kd->dax_active ? ", dax-ro" : "");
+ 	return 0;
+ 
+ out_disk:
+@@ -342,7 +781,7 @@ static int __init kwblk_add(u32 index, const struct kwblk_info *info)
+ 	return err;
+ }
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_KW_PARK
+ /*
+  * A snapshot was restored into a new host, which may not serve reads on
+  * other CPUs (one older than KWBLK_F_ANY_CPU calls that a fatal error), or
+@@ -355,6 +794,9 @@ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void
+ 	struct kwblk_dev *kd;
+ 	u32 i;
+ 
++	kwblk_dax_ready = (kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO) &&
++			   kw_dax_get_info(&kwblk_dax_info) == 0);
++
+ 	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
+ 		kd = kwblk_devs[i];
+ 		if (!kd)
+@@ -362,9 +804,14 @@ static int kwblk_restored(struct notifier_block *nb, unsigned long action, void
+ 		memset(&info, 0, sizeof(info));
+ 		if (wasm_driver_block_info(i, &info) < 0)
+ 			info.flags = 0;
+-		kd->info.flags = (kd->info.flags & ~(KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW)) |
+-				 (info.flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW));
++		kd->info.flags = (kd->info.flags & ~(KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW | KWBLK_F_DAX_RO)) |
++				 (info.flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW | KWBLK_F_DAX_RO));
++		/* Clear stale DAX mapping before re-binding on the restored host. */
++		kwblk_dax_try_bind(kd, info.flags);
+ 	}
++	kwblk_ring.active = false;
++	if (kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		kwblk_ring_setup();
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -390,6 +837,13 @@ static int __init kwblk_init(void)
+ 		return err;
+ 	}
+ 
++	if (kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO) &&
++	    kw_dax_get_info(&kwblk_dax_info) == 0)
++		kwblk_dax_ready = true;
++
++	if (kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		kwblk_ring_setup();
++
+ 	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
+ 		memset(&info, 0, sizeof(info));
+ 		if (wasm_driver_block_info(i, &info) < 0)
+@@ -399,7 +853,7 @@ static int __init kwblk_init(void)
+ 		if (!kwblk_add(i, &info))
+ 			kwblk_ndevs++;
+ 	}
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_KW_PARK
+ 	/* Run in kwparkd, on CPU 0, before any other task resumes. */
+ 	kw_park_register_restore_notifier(&kwblk_restore_nb);
+ #endif
+diff --git a/fs/erofs/data.c b/fs/erofs/data.c
+--- a/fs/erofs/data.c
++++ b/fs/erofs/data.c
+@@ -6,6 +6,7 @@
+  */
+ #include "internal.h"
+ #include <linux/filelock.h>
++#include <linux/kw_dax_ro.h>
+ #include <linux/sched/mm.h>
+ #include <trace/events/erofs.h>
+ 
+@@ -436,6 +437,78 @@ static sector_t erofs_bmap(struct address_space *mapping, sector_t block)
+ 	return iomap_bmap(mapping, block, erofs_iomap_next);
+ }
+ 
++/*
++ * Zero-double-cache direct read path for uncompressed EROFS files backed by a
++ * kwblk F_DAX_RO device: copies directly from the host's hardware-PROT_READ
++ * DAX window into @to without allocating guest page-cache folios.
++ */
++static ssize_t erofs_kw_dax_read_iter(struct kiocb *iocb, struct iov_iter *to)
++{
++	struct inode *inode = file_inode(iocb->ki_filp);
++	struct super_block *sb = inode->i_sb;
++	loff_t isize = i_size_read(inode);
++	loff_t pos = iocb->ki_pos;
++	ssize_t copied = 0, err = 0;
++
++	if (pos >= isize)
++		return 0;
++
++	while (pos < isize && iov_iter_count(to)) {
++		struct erofs_map_blocks map = {
++			.m_la = pos,
++			.m_llen = min_t(u64, iov_iter_count(to), isize - pos),
++		};
++		struct erofs_map_dev mdev;
++		size_t chunk;
++		ssize_t n;
++		int ret;
++
++		ret = erofs_map_blocks(inode, &map);
++		if (ret < 0) {
++			err = ret;
++			break;
++		}
++		if (map.m_flags & EROFS_MAP_META) {
++			err = -EOPNOTSUPP;
++			break;
++		}
++
++		chunk = min_t(u64, iov_iter_count(to),
++			      min_t(u64, isize - pos,
++				    map.m_llen - (pos - map.m_la)));
++		if (!chunk)
++			break;
++
++		if (!(map.m_flags & EROFS_MAP_MAPPED)) {
++			n = iov_iter_zero(chunk, to);
++		} else {
++			mdev = (struct erofs_map_dev) {
++				.m_deviceid = map.m_deviceid,
++				.m_pa = map.m_pa,
++			};
++			ret = erofs_map_dev(sb, &mdev);
++			if (ret || !mdev.m_bdev) {
++				err = -EOPNOTSUPP;
++				break;
++			}
++			n = kwblk_dax_copy_to_iter(mdev.m_bdev,
++						   mdev.m_pa + (pos - map.m_la),
++						   chunk, to);
++		}
++		if (n <= 0) {
++			err = n;
++			break;
++		}
++		pos += n;
++		copied += n;
++	}
++	if (copied > 0) {
++		iocb->ki_pos = pos;
++		return copied;
++	}
++	return err;
++}
++
+ static ssize_t erofs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ {
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+@@ -447,6 +520,14 @@ static ssize_t erofs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	if (IS_ENABLED(CONFIG_FS_DAX) && IS_DAX(inode))
+ 		return dax_iomap_rw(iocb, to, erofs_iomap_next);
+ 
++	if (unlikely(inode->i_sb->s_bdev &&
++		     kwblk_bdev_has_dax_ro(inode->i_sb->s_bdev) &&
++		     !erofs_inode_is_data_compressed(EROFS_I(inode)->datalayout))) {
++		ssize_t ret = erofs_kw_dax_read_iter(iocb, to);
++		if (ret >= 0)
++			return ret;
++	}
++
+ 	if ((iocb->ki_flags & IOCB_DIRECT) && inode->i_sb->s_bdev) {
+ 		struct erofs_iomap_iter_ctx iter_ctx = {
+ 			.realinode = inode,
+diff --git a/include/linux/kw_dax_ro.h b/include/linux/kw_dax_ro.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/kw_dax_ro.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Read-only DAX direct-window hooks exported by kwblk for erofs and other
++ * read-only filesystems to avoid double-caching in guest memory 0.
++ *
++ * Copyright (C) 2026 Nanocell Labs
++ */
++
++#ifndef _LINUX_KW_DAX_RO_H
++#define _LINUX_KW_DAX_RO_H
++
++#include <linux/types.h>
++
++struct block_device;
++struct iov_iter;
++
++#ifdef CONFIG_BLK_DEV_KWBLK
++bool kwblk_bdev_has_dax_ro(struct block_device *bdev);
++ssize_t kwblk_dax_read_bytes(struct block_device *bdev, u64 byte_off,
++			     void *dst, size_t len);
++ssize_t kwblk_dax_copy_to_iter(struct block_device *bdev, u64 byte_off,
++			       size_t len, struct iov_iter *to);
++#else
++static inline bool kwblk_bdev_has_dax_ro(struct block_device *bdev)
++{
++	return false;
++}
++static inline ssize_t kwblk_dax_read_bytes(struct block_device *bdev, u64 byte_off,
++					   void *dst, size_t len)
++{
++	return -EOPNOTSUPP;
++}
++static inline ssize_t kwblk_dax_copy_to_iter(struct block_device *bdev, u64 byte_off,
++					     size_t len, struct iov_iter *to)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif /* _LINUX_KW_DAX_RO_H */

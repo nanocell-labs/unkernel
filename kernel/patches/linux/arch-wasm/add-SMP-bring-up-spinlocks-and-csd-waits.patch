@@ -657,7 +657,7 @@ new file mode 100644
 +{
 +	u64 limit, now;
 +
-+	cpu_relax();
++	kw_cpu_relax_poll();
 +	if (++s->n & 255)
 +		return false;
 +	kw_spin_timer();

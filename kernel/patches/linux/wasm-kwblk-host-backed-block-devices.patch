@@ -40,8 +40,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  drivers/block/Kconfig  |   9 +
  drivers/block/Makefile |   1 +
- drivers/block/kwblk.c  | 405 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 415 insertions(+)
+ drivers/block/kwblk.c  | 408 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 418 insertions(+)
  create mode 100644 drivers/block/kwblk.c
 
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
@@ -78,7 +78,7 @@ diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwblk.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,408 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwblk: host-backed block devices for unkernel.
@@ -153,6 +153,7 @@ new file mode 100644
 +#define KWBLK_F_DISCARD		(1U << 2)	/* accepts discard */
 +#define KWBLK_F_WRITE_ZEROES	(1U << 3)	/* accepts write-zeroes */
 +#define KWBLK_F_ANY_CPU		(1U << 4)	/* reads may be submitted on any CPU */
++#define KWBLK_F_ANY_CPU_RW	(1U << 5)	/* all ops may be submitted on any CPU */
 +
 +/* wasm_driver_block_submit() on a CPU other than 0: not served there, send it to CPU 0. */
 +#define KWBLK_SUBMIT_DEFER	2
@@ -301,8 +302,9 @@ new file mode 100644
 +	blk_mq_start_request(rq);
 +#ifdef CONFIG_SMP
 +	if (smp_processor_id()) {
-+		/* A read of a KWBLK_F_ANY_CPU disk: this CPU's host may serve it. */
-+		if ((kd->info.flags & KWBLK_F_ANY_CPU) && req->op == KWBLK_OP_READ) {
++		/* KWBLK_F_ANY_CPU_RW (all ops) or KWBLK_F_ANY_CPU (reads). */
++		if ((kd->info.flags & KWBLK_F_ANY_CPU_RW) ||
++		    ((kd->info.flags & KWBLK_F_ANY_CPU) && req->op == KWBLK_OP_READ)) {
 +			int ret = wasm_driver_block_submit(req);
 +
 +			if (ret <= 0) {
@@ -373,7 +375,10 @@ new file mode 100644
 +		lim.max_write_zeroes_sectors = UINT_MAX >> SECTOR_SHIFT;
 +
 +	kd->tag_set.ops = &kwblk_mq_ops;
-+	kd->tag_set.nr_hw_queues = 1;
++	kd->tag_set.nr_hw_queues =
++		(IS_ENABLED(CONFIG_SMP) &&
++		 (info->flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW))) ?
++		num_possible_cpus() : 1;
 +	kd->tag_set.nr_maps = 1;
 +	kd->tag_set.queue_depth = KWBLK_QUEUE_DEPTH;
 +	kd->tag_set.numa_node = NUMA_NO_NODE;
@@ -438,10 +443,8 @@ new file mode 100644
 +		memset(&info, 0, sizeof(info));
 +		if (wasm_driver_block_info(i, &info) < 0)
 +			info.flags = 0;
-+		if (info.flags & KWBLK_F_ANY_CPU)
-+			kd->info.flags |= KWBLK_F_ANY_CPU;
-+		else
-+			kd->info.flags &= ~KWBLK_F_ANY_CPU;
++		kd->info.flags = (kd->info.flags & ~(KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW)) |
++				 (info.flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW));
 +	}
 +	return NOTIFY_OK;
 +}

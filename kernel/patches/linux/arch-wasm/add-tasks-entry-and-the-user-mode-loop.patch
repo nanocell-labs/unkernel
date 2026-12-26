@@ -42,14 +42,14 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/current.h      |  29 ++
  arch/wasm/include/asm/entry-common.h |  35 ++
- arch/wasm/include/asm/entry.h        |  24 ++
- arch/wasm/include/asm/processor.h    |  98 +++++
+ arch/wasm/include/asm/entry.h        |  27 ++
+ arch/wasm/include/asm/processor.h    | 109 +++++
  arch/wasm/include/asm/stacktrace.h   |  16 +
  arch/wasm/include/asm/thread_info.h  |  51 +++
- arch/wasm/kernel/entry.S             | 174 +++++++++
- arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
- arch/wasm/kernel/traps.c             | 376 ++++++++++++++++++
- 9 files changed, 1352 insertions(+)
+ arch/wasm/kernel/entry.S             | 174 ++++++++
+ arch/wasm/kernel/process.c           | 566 ++++++++++++++++++++++++++
+ arch/wasm/kernel/traps.c             | 578 +++++++++++++++++++++++++++
+ 9 files changed, 1585 insertions(+)
  create mode 100644 arch/wasm/include/asm/current.h
  create mode 100644 arch/wasm/include/asm/entry-common.h
  create mode 100644 arch/wasm/include/asm/entry.h
@@ -138,7 +138,7 @@ diff --git a/arch/wasm/include/asm/entry.h b/arch/wasm/include/asm/entry.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/entry.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,27 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_ENTRY_H
@@ -159,6 +159,9 @@ new file mode 100644
 +void __noreturn user_mode_loop(struct pt_regs *regs);
 +
 +/* mm/fault.c: a KW_EV_FAULT from user mode; access is a KW_ACCESS_* value. */
++struct mm_struct;
++bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
++		 unsigned int access);
 +void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
 +			unsigned int access);
 +
@@ -167,7 +170,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/processor.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,109 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PROCESSOR_H
@@ -188,10 +191,21 @@ new file mode 100644
 + */
 +#define TASK_SIZE		(_AC(1, UL) << 48)
 +#define TASK_SIZE_MAX		TASK_SIZE
++#define STACK_TOP_MAX		TASK_SIZE
++#define KW_VA_LOW_TOP		(_AC(0xf0000000, UL))
++
++#ifndef __ASSEMBLER__
++extern unsigned int kw_hw_mmu_gran;
++extern int kw_va_low;
++#define kw_va_low_active()	(kw_hw_mmu_gran && kw_va_low)
++#define DEFAULT_MAP_WINDOW	(kw_va_low_active() ? KW_VA_LOW_TOP : TASK_SIZE)
++#define STACK_TOP		(kw_va_low_active() ? KW_VA_LOW_TOP : TASK_SIZE)
++#define TASK_UNMAPPED_BASE	PAGE_ALIGN(DEFAULT_MAP_WINDOW / 3)
++#else
 +#define DEFAULT_MAP_WINDOW	TASK_SIZE
 +#define STACK_TOP		TASK_SIZE
-+#define STACK_TOP_MAX		TASK_SIZE
 +#define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 3)
++#endif
 +
 +#ifndef __ASSEMBLER__
 +
@@ -526,7 +540,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,566 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -1045,6 +1059,23 @@ new file mode 100644
 +	regs->user.pc = pc;
 +	regs->user.sp = sp;
 +	regs->kernel = 0;
++
++	/*
++	 * Align the initial brk base to the host hardware MMU granule (16 KiB
++	 * or 64 KiB) when active, so heap faults align with contiguous batch
++	 * prefaults and CAP_HW_MMU memory-1 slots.
++	 */
++	if (kw_hw_mmu_gran > PAGE_SIZE && current->mm) {
++		struct mm_struct *mm = current->mm;
++		unsigned long aligned = ALIGN(mm->start_brk, kw_hw_mmu_gran);
++
++		if (mm->start_brk == mm->brk && aligned > mm->start_brk &&
++		    aligned < STACK_TOP && mmap_read_trylock(mm)) {
++			if (!find_vma_intersection(mm, mm->start_brk, aligned))
++				mm->start_brk = mm->brk = aligned;
++			mmap_read_unlock(mm);
++		}
++	}
 +}
 +
 +void show_regs(struct pt_regs *regs)
@@ -1080,7 +1111,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,578 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -1106,7 +1137,9 @@ new file mode 100644
 +#include <asm/park.h>
 +#include <asm/syscall.h>
 +#include <asm/time.h>
++#include <linux/cred.h>
 +#include <asm/tlbflush.h>
++#include <asm/vdso.h>
 +#include <asm/wasm.h>
 +
 +/*
@@ -1119,12 +1152,37 @@ new file mode 100644
 + * pipe with pselect() after EOF until dpkg exits, and dpkg never ran again.
 + */
 +#define KW_SLICE	200000ULL
++#define KW_SLICE_MAX	8000000ULL
 +#define KW_ENTRY_COST	1000ULL
++#define KW_FAST_ENTRY_COST	64ULL
++/* Host IRQ bits indicating interactive/I/O activity (not periodic timer/profile). */
++#define KW_IRQ_IO_MASK	(~(BIT(WASM_IRQ_TIMER) | BIT(WASM_IRQ_PROFILE)))
++
++/*
++ * Target slice duration in microseconds for pure CPU-bound bursts (kw.slice_us=).
++ * Scales KW_SLICE dynamically up to KW_SLICE_MAX using kw_slice.rate when user
++ * code runs uninterrupted compute, and snaps back to KW_SLICE immediately on
++ * IRQ/I/O/tty/9P/context-switch/syscall activity. 0 locks to fixed KW_SLICE.
++ */
++static unsigned int kw_slice_us = 1000;
++
++static int __init kw_slice_us_param(char *arg)
++{
++	unsigned int us;
++
++	if (!arg || kstrtouint(arg, 10, &us) || us > 20000) {
++		pr_warn("kw.slice_us: ignoring '%s': expected 0..20000\n", arg ?: "");
++		return 0;
++	}
++	kw_slice_us = us;
++	return 0;
++}
++early_param("kw.slice_us", kw_slice_us_param);
 +
 +/*
 + * The CPU's timer is only checked between slices, so a slice is cut to end
 + * about when the timer expires: from the time left and the rate at which
-+ * this CPU used its budget lately (user instructions, and KW_ENTRY_COST for
++ * this CPU used its budget lately (user instructions, and entry_cost for
 + * each syscall and fault). The rate is the highest one measured, lowered by
 + * 1/16 at each measurement, so that one slice with a sleep in it hardly
 + * lowers it. When it is too high the slice ends late (at most as late as an
@@ -1135,7 +1193,7 @@ new file mode 100644
 + */
 +#define KW_SLICE_MIN	2000ULL
 +/* Slices are added up until they last this long, then measure the rate. */
-+#define KW_SLICE_RATED_NS	(20 * NSEC_PER_USEC)
++#define KW_SLICE_RATED_NS	(250 * NSEC_PER_USEC)
 +/*
 + * The lowest rate assumed, a budget of about 50 million a second, so that
 + * a rate measured in a slow phase does not cut the slices of faster code
@@ -1154,8 +1212,17 @@ new file mode 100644
 +	u64 sum_used;
 +	/* Budget used per 1024 ns. */
 +	u32 rate;
++	/* Adaptive refill budget and proportional blocking-entry charge. */
++	u64 refill;
++	u64 entry_cost;
++	/* Syscalls executed in the current slice (snaps back to short slice). */
++	u32 syscalls;
 +};
-+static DEFINE_PER_CPU(struct kw_slice, kw_slice) = { .rate = 400 };
++static DEFINE_PER_CPU_ALIGNED(struct kw_slice, kw_slice) = {
++	.rate = 400,
++	.refill = KW_SLICE,
++	.entry_cost = KW_ENTRY_COST,
++};
 +
 +DEFINE_PER_CPU(u8, kw_slice_recut);
 +
@@ -1223,6 +1290,8 @@ new file mode 100644
 +	slice->start_ns = now;
 +	slice->start_budget = cpu->budget;
 +	slice->measuring = true;
++	if (!IS_ENABLED(CONFIG_SMP))
++		kw_vvar_update(cpu->icount, slice->rate);
 +}
 +
 +int show_unhandled_signals = 1;
@@ -1234,10 +1303,83 @@ new file mode 100644
 +	return sys_ni_syscall();
 +}
 +
-+static void do_syscall(struct pt_regs *regs)
++/* Direct syscall wrappers for hot-path switch dispatch (avoids call_indirect). */
++asmlinkage long __wasm_sys_read(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_write(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_openat(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_close(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_newfstatat(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_newfstat(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_lseek(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_pread64(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_writev(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_brk(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_mmap(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_mprotect(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_munmap(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_futex(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_rt_sigprocmask(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_ioctl(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_fcntl(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_epoll_pwait(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_clock_gettime(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_getdents64(const struct pt_regs *regs);
++
++static inline u64 kw_syscall_cost(long nr)
++{
++	switch (nr) {
++	case __NR_pselect6:
++	case __NR_ppoll:
++	case __NR_epoll_pwait:
++	case __NR_epoll_pwait2:
++	case __NR_sched_yield:
++	case __NR_futex:
++	case __NR_nanosleep:
++	case __NR_clock_nanosleep:
++		return __this_cpu_read(kw_slice.entry_cost);
++	default:
++		return KW_FAST_ENTRY_COST;
++	}
++}
++
++static u64 do_syscall(struct pt_regs *regs)
 +{
 +	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
 +	long nr = (int)regs->user.x[8];
++
++	/*
++	 * Inline leaf fast path: bypasses context-tracking, IRQ toggles, and
++	 * Wasm call_indirect when no tracing/seccomp/exit work is pending.
++	 */
++	if (likely(!(READ_ONCE(current_thread_info()->syscall_work) &
++		     (SYSCALL_WORK_ENTER | SYSCALL_WORK_EXIT)) &&
++		   !(READ_ONCE(current_thread_info()->flags) &
++		     EXIT_TO_USER_MODE_WORK))) {
++		switch (nr) {
++		case __NR_getpid:
++			regs->user.x[0] = task_tgid_vnr(current);
++			return KW_FAST_ENTRY_COST;
++		case __NR_gettid:
++			regs->user.x[0] = task_pid_vnr(current);
++			return KW_FAST_ENTRY_COST;
++		case __NR_getuid:
++			regs->user.x[0] = from_kuid_munged(current_user_ns(),
++							  current_uid());
++			return KW_FAST_ENTRY_COST;
++		case __NR_geteuid:
++			regs->user.x[0] = from_kuid_munged(current_user_ns(),
++							  current_euid());
++			return KW_FAST_ENTRY_COST;
++		case __NR_getgid:
++			regs->user.x[0] = from_kgid_munged(current_user_ns(),
++							  current_gid());
++			return KW_FAST_ENTRY_COST;
++		case __NR_getegid:
++			regs->user.x[0] = from_kgid_munged(current_user_ns(),
++							  current_egid());
++			return KW_FAST_ENTRY_COST;
++		}
++	}
 +
 +	regs->orig_x0 = regs->user.x[0];
 +	regs->syscallno = nr;
@@ -1255,15 +1397,80 @@ new file mode 100644
 +	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
 +	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 +	    nr != NO_SYSCALL) {
-+		if (nr >= 0 && nr < NR_syscalls) {
-+			nr = array_index_nospec(nr, NR_syscalls);
-+			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
-+		} else {
-+			regs->user.x[0] = -ENOSYS;
++		switch (nr) {
++		case __NR_read:
++			regs->user.x[0] = __wasm_sys_read(regs);
++			break;
++		case __NR_write:
++			regs->user.x[0] = __wasm_sys_write(regs);
++			break;
++		case __NR_openat:
++			regs->user.x[0] = __wasm_sys_openat(regs);
++			break;
++		case __NR_close:
++			regs->user.x[0] = __wasm_sys_close(regs);
++			break;
++		case __NR_newfstatat:
++			regs->user.x[0] = __wasm_sys_newfstatat(regs);
++			break;
++		case __NR_fstat:
++			regs->user.x[0] = __wasm_sys_newfstat(regs);
++			break;
++		case __NR_lseek:
++			regs->user.x[0] = __wasm_sys_lseek(regs);
++			break;
++		case __NR_pread64:
++			regs->user.x[0] = __wasm_sys_pread64(regs);
++			break;
++		case __NR_writev:
++			regs->user.x[0] = __wasm_sys_writev(regs);
++			break;
++		case __NR_brk:
++			regs->user.x[0] = __wasm_sys_brk(regs);
++			break;
++		case __NR_mmap:
++			regs->user.x[0] = __wasm_sys_mmap(regs);
++			break;
++		case __NR_mprotect:
++			regs->user.x[0] = __wasm_sys_mprotect(regs);
++			break;
++		case __NR_munmap:
++			regs->user.x[0] = __wasm_sys_munmap(regs);
++			break;
++		case __NR_futex:
++			regs->user.x[0] = __wasm_sys_futex(regs);
++			break;
++		case __NR_rt_sigprocmask:
++			regs->user.x[0] = __wasm_sys_rt_sigprocmask(regs);
++			break;
++		case __NR_ioctl:
++			regs->user.x[0] = __wasm_sys_ioctl(regs);
++			break;
++		case __NR_fcntl:
++			regs->user.x[0] = __wasm_sys_fcntl(regs);
++			break;
++		case __NR_epoll_pwait:
++			regs->user.x[0] = __wasm_sys_epoll_pwait(regs);
++			break;
++		case __NR_clock_gettime:
++			regs->user.x[0] = __wasm_sys_clock_gettime(regs);
++			break;
++		case __NR_getdents64:
++			regs->user.x[0] = __wasm_sys_getdents64(regs);
++			break;
++		default:
++			if (nr >= 0 && nr < NR_syscalls) {
++				nr = array_index_nospec(nr, NR_syscalls);
++				regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
++			} else {
++				regs->user.x[0] = -ENOSYS;
++			}
++			break;
 +		}
 +	}
 +
 +	syscall_exit_to_user_mode(regs);
++	return kw_syscall_cost(nr);
 +}
 +
 +static void do_user_trap(struct pt_regs *regs, int signo, int code,
@@ -1293,11 +1500,11 @@ new file mode 100644
 +}
 +
 +/* Returns its clock reading if it took no interrupt, else 0. */
-+static u64 do_user_interrupt(struct pt_regs *regs)
++static u64 do_user_interrupt(struct pt_regs *regs, u32 *irqs_out)
 +{
 +	u64 now = wasm_cpu_clock_get_monotonic();
 +	bool yield = kw_yield_due(now);
-+	bool took;
++	u32 irqs;
 +
 +	/* Before another task can run on this CPU's slice. */
 +	kw_slice_rate(wasm_kw_cpu, now);
@@ -1312,17 +1519,18 @@ new file mode 100644
 +	 * it do not wait for it (tlb.c).
 +	 */
 +	if (yield && !IS_ENABLED(CONFIG_SMP))
-+		kw_yield_now();
++		now = kw_yield_now();
 +
 +	irqentry_enter_from_user_mode(regs);
-+	took = wasm_poll_irqs(regs);
++	irqs = wasm_poll_irqs_at(regs, now);
 +	/* A time sample of user code, which needs task context (prof.c). */
 +	kw_prof_user_tick();
 +	irqentry_exit_to_user_mode(regs);
 +
 +	if (yield && IS_ENABLED(CONFIG_SMP))
 +		kw_yield_now();
-+	return took ? 0 : now;
++	*irqs_out = irqs;
++	return irqs ? 0 : now;
 +}
 +
 +void __noreturn user_mode_loop(struct pt_regs *regs)
@@ -1415,15 +1623,20 @@ new file mode 100644
 +			}
 +		}
 +
-+		/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
-+		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
-+			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
-+
 +		switch (ev) {
-+		case KW_EV_SYSCALL:
-+			do_syscall(regs);
++		case KW_EV_SYSCALL: {
++			u64 cost = do_syscall(regs);
++
++			__this_cpu_inc(kw_slice.syscalls);
++			cpu->budget -= min(cpu->budget, cost);
 +			break;
++		}
 +		case KW_EV_FAULT:
++			/* Fast A/D fixup before irqentry_enter and with 0 budget cost. */
++			if (likely(cpu->ev.addr < TASK_SIZE) &&
++			    kw_fixup_ad(current->mm, cpu->ev.addr, cpu->ev.access))
++				break;
++			cpu->budget -= min(cpu->budget, __this_cpu_read(kw_slice.entry_cost));
 +			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
 +			break;
 +		case KW_EV_ILLEGAL:
@@ -1438,17 +1651,37 @@ new file mode 100644
 +		case KW_EV_BUDGET:
 +		case KW_EV_INTERRUPT: {
 +			unsigned long switches = current->nvcsw + current->nivcsw;
-+			u64 now = do_user_interrupt(regs);
++			u32 irqs = 0;
++			u64 now = do_user_interrupt(regs, &irqs);
++			struct kw_slice *slice = this_cpu_ptr(&kw_slice);
++			bool switched = current->nvcsw + current->nivcsw != switches;
++			unsigned int slice_us = READ_ONCE(kw_slice_us);
 +
 +			/* Another task's slice may have run meanwhile: not measured across the refill. */
-+			this_cpu_ptr(&kw_slice)->measuring = false;
-+			cpu->budget = KW_SLICE;
++			slice->measuring = false;
++			if (!slice_us || ev == KW_EV_INTERRUPT || switched ||
++			    (irqs & KW_IRQ_IO_MASK) || slice->syscalls > 4) {
++				/* Snap back to short slice on IRQ/I/O/tty/9P or syscall/switch activity. */
++				slice->refill = KW_SLICE;
++				slice->entry_cost = KW_ENTRY_COST;
++			} else {
++				/* Pure CPU-bound burst: scale slice smoothly up to time-calibrated target. */
++				u64 target = ((u64)slice_us * NSEC_PER_USEC * slice->rate) >> 10;
++
++				target = clamp(target, KW_SLICE, KW_SLICE_MAX);
++				slice->refill = min(target, slice->refill << 1);
++				slice->entry_cost = max(KW_ENTRY_COST, slice->refill / 200);
++			}
++			slice->syscalls = 0;
++			cpu->budget = slice->refill;
 +			/*
 +			 * Its clock reading, unless it took an interrupt or this
 +			 * task was switched out meanwhile (kw_slice_cut() also
 +			 * reads anew after a recut was asked for).
 +			 */
-+			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
++			kw_slice_cut(cpu, switched ? 0 : now);
++			if (!IS_ENABLED(CONFIG_SMP))
++				kw_vvar_update(cpu->icount, slice->rate);
 +			break;
 +		}
 +		default:

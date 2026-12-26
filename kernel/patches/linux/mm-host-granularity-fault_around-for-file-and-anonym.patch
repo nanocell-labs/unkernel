@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:44:06 +0000
+Subject: [PATCH] mm: host-granularity fault_around for file and anonymous
+ pages on arch/wasm
+
+Scale file and anonymous fault_around windows to the host hardware MMU granularity (16 KiB on Apple Silicon, 64 KiB on Windows; tunable via kw.fault_around=BYTES) and populate newly readahead uptodate file pages (.so, erofs, ext4) immediately after cold finish_fault() in do_read_fault() via kw_post_read_fault_around().
+
+When CAP_HW_MMU is active (kw_hw_mmu_gran > 0), issue one contiguous kw_host_jit_mmu(MMU_OP_MAP) prefill per physically contiguous aligned 16 KiB / 64 KiB block for anonymous batch fills, COW batch copies, and file fault_around spans instead of 4-16 separate fault/remap crossings, tracking per-CPU kernel-mapped state so switch_mm and TLB flushes never leave stale memory-1 entries. Adds /proc/kwfault counters for verification.
+---
+ arch/wasm/include/asm/kwcpu.h |  28 ++++
+ arch/wasm/mm/tlb.c            | 241 +++++++++++++++++++++++++++++++++-
+ mm/memory.c                   |  98 +++++++++++++-
+ 3 files changed, 364 insertions(+), 3 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -24,6 +24,34 @@ void kw_cpu_alloc_boot(void);
+ void kw_set_hw_mmu(struct kw_cpu *cpu, void *perm_ptr, u64 va_limit);
+ u32 kw_get_hw_mmu_gran(const struct kw_cpu *cpu);
+ 
++/*
++ * Host-granularity fault_around & single-call contiguous MMU_OP_MAP prefill
++ * (arch/wasm/mm/tlb.c, mm/memory.c).
++ */
++struct vm_area_struct;
++extern unsigned int kw_fault_around_win_pages;
++void kw_hw_mmu_prefill_range(struct mm_struct *mm, unsigned long base,
++			     unsigned int nr_pages, unsigned long pfn_base,
++			     bool writable);
++void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
++			    unsigned int nr_pages, bool writable);
++void kw_sync_fault_around_bytes(unsigned long bytes);
++
++enum kw_fault_stat_kind {
++	KW_FSTAT_ANON_BATCH = 0,
++	KW_FSTAT_ANON_PAGES,
++	KW_FSTAT_ZERO_BATCH,
++	KW_FSTAT_WP_BATCH,
++	KW_FSTAT_FILE_POST_FA,
++	KW_FSTAT_FILE_POST_PAGES,
++	KW_FSTAT_HW_PREFILL_MAPS,
++	KW_FSTAT_HW_PREFILL_PAGES,
++	KW_FSTAT_MPROTECT_COALESCED,
++	KW_FSTAT_ASID_SWITCHES,
++	KW_FSTAT_NR,
++};
++void kw_fault_stat_add(enum kw_fault_stat_kind kind, unsigned long delta);
++
+ #ifdef CONFIG_SMP
+ /* The other CPUs' come from kw_smp_init_cpus() (smp.c). */
+ extern struct kw_cpu *kw_cpus[NR_CPUS] __aligned(128);
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -21,6 +21,8 @@
+ #include <linux/init.h>
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/sched.h>
+ #include <linux/smp.h>
+@@ -45,10 +47,203 @@ unsigned long kw_cpu_size;
+  */
+ #define KW_HW_PERM_SIZE		(SZ_1M + SZ_4K)
+ #define KW_HW_VA_LIMIT		(1ULL << 32)
++#define KW_MMU_OP_MAP		1U
++#define KW_MMU_OP_UNMAP		2U
++#define KW_MMU_OP_PROTECT	3U
++#define KW_MMU_OP_RESET		4U
++#define KW_MMU_PROT_R		1U
++#define KW_MMU_PROT_RW		2U
++
++/* Existing import shared with libkwemu.a (0 new Wasm imports). */
++int kw_host_jit_mmu(u32 op, u64 a, u64 b, u64 c)
++	__unkernel_import(kw_host_jit_mmu);
+ 
+ unsigned int kw_hw_mmu_gran __ro_after_init;
++unsigned int kw_fault_around_win_pages = 4;	/* default 16 KiB; scaled to hw_gran */
++static int kw_fault_around_param_bytes = -1;	/* -1 = auto, 0 = off */
+ int kw_va_low = 1;
+ static void *kw_hw_perms[NR_CPUS] __ro_after_init;
++static DEFINE_PER_CPU(bool, kw_hw_mmu_kernel_mapped);
++
++struct kw_fault_stats {
++	unsigned long v[KW_FSTAT_NR];
++};
++static DEFINE_PER_CPU(struct kw_fault_stats, kw_fault_stats);
++
++void kw_fault_stat_add(enum kw_fault_stat_kind kind, unsigned long delta)
++{
++	if (likely((unsigned int)kind < KW_FSTAT_NR && delta))
++		this_cpu_add(kw_fault_stats.v[kind], delta);
++}
++
++static int __init kw_fault_around_param(char *arg)
++{
++	unsigned long bytes;
++
++	if (!arg || kstrtoul(arg, 0, &bytes)) {
++		pr_warn("kw.fault_around: ignoring '%s'\n", arg ?: "");
++		return 0;
++	}
++	if (bytes == 0) {
++		kw_fault_around_param_bytes = 0;
++		kw_fault_around_win_pages = 0;
++	} else {
++		bytes = clamp_t(unsigned long, rounddown_pow_of_two(bytes),
++				PAGE_SIZE, SZ_64K);
++		kw_fault_around_param_bytes = (int)bytes;
++		kw_fault_around_win_pages = (unsigned int)(bytes >> PAGE_SHIFT);
++	}
++	return 0;
++}
++early_param("kw.fault_around", kw_fault_around_param);
++
++/*
++ * Issue one single contiguous MMU_OP_MAP for a physically contiguous,
++ * host-granularity-aligned [base, base + nr_pages * PAGE_SIZE) block just
++ * populated by fault_around / anon batch prefault. Tracks per-CPU
++ * kw_hw_mmu_kernel_mapped so switch_mm / flush_tlb_* never leave stale
++ * memory-1 mappings even if kwemu never entered JIT for this mm.
++ */
++void kw_hw_mmu_prefill_range(struct mm_struct *mm, unsigned long base,
++			     unsigned int nr_pages, unsigned long pfn_base,
++			     bool writable)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	u64 len, host_base;
++	u32 prot;
++
++	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm)
++		return;
++	len = (u64)nr_pages << PAGE_SHIFT;
++	if (base >= KW_HW_VA_LIMIT || len > KW_HW_VA_LIMIT - base)
++		return;
++	host_base = (u64)pfn_base << PAGE_SHIFT;
++	if (!IS_ALIGNED(base, gran) || !IS_ALIGNED(host_base, gran) ||
++	    !IS_ALIGNED(len, gran))
++		return;
++	prot = writable ? KW_MMU_PROT_RW : KW_MMU_PROT_R;
++	if (kw_host_jit_mmu(KW_MMU_OP_MAP, (u64)base, host_base,
++			    (len << 8) | prot) == 1) {
++		this_cpu_write(kw_hw_mmu_kernel_mapped, true);
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_HW_PREFILL_MAPS]);
++		this_cpu_add(kw_fault_stats.v[KW_FSTAT_HW_PREFILL_PAGES], nr_pages);
++	}
++}
++
++/*
++ * Scan a freshly populated file fault_around PTE range for contiguous,
++ * host-granularity-aligned physical runs (e.g. erofs/ext4 large folios) and
++ * issue a single contiguous MMU_OP_MAP per run.
++ */
++void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
++			    unsigned int nr_pages, bool writable)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	unsigned int step, off;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *ptep;
++
++	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm)
++		return;
++	step = gran >> PAGE_SHIFT;
++	if (nr_pages < step || !IS_ALIGNED(base, gran))
++		return;
++	if (base >= KW_HW_VA_LIMIT ||
++	    ((u64)nr_pages << PAGE_SHIFT) > KW_HW_VA_LIMIT - base)
++		return;
++
++	pgd = pgd_offset(mm, base);
++	p4d = p4d_offset(pgd, base);
++	if (p4d_none(*p4d) || !p4d_present(*p4d))
++		return;
++	pud = pud_offset(p4d, base);
++	if (pud_none(*pud) || !pud_present(*pud))
++		return;
++	pmd = pmd_offset(pud, base);
++	if (pmd_none(*pmd) || !(pmd_val(*pmd) & _PAGE_PRESENT))
++		return;
++	ptep = (pte_t *)pmd_page_vaddr(*pmd) + pte_index(base);
++
++	for (off = 0; off + step <= nr_pages; ) {
++		unsigned long p0_val = pte_val(READ_ONCE(ptep[off]));
++		unsigned long base_pfn;
++		unsigned int run = 0;
++		bool all_writable = writable;
++
++		if (!(p0_val & _PAGE_PRESENT) || !(p0_val & _PAGE_USER)) {
++			off += step;
++			continue;
++		}
++		base_pfn = __page_val_to_pfn(p0_val);
++		if (!IS_ALIGNED(base_pfn, step)) {
++			off += step;
++			continue;
++		}
++		while (off + run < nr_pages) {
++			unsigned long v = pte_val(READ_ONCE(ptep[off + run]));
++
++			if (!(v & _PAGE_PRESENT) || !(v & _PAGE_USER))
++				break;
++			if (__page_val_to_pfn(v) != base_pfn + run)
++				break;
++			if (!(v & _PAGE_WRITE))
++				all_writable = false;
++			run++;
++		}
++		run = rounddown(run, step);
++		if (run >= step) {
++			kw_hw_mmu_prefill_range(mm, base + ((unsigned long)off << PAGE_SHIFT),
++						run, base_pfn, all_writable);
++			off += run;
++		} else {
++			off += step;
++		}
++	}
++}
++
++static int kw_fault_proc_show(struct seq_file *m, void *v)
++{
++	unsigned long tot[KW_FSTAT_NR] = { };
++	int cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		const struct kw_fault_stats *c = per_cpu_ptr(&kw_fault_stats, cpu);
++
++		for (i = 0; i < KW_FSTAT_NR; i++)
++			tot[i] += READ_ONCE(c->v[i]);
++	}
++	seq_printf(m,
++		   "gran %u win_pages %u anon_batch %lu anon_pages %lu "
++		   "zero_batch %lu wp_batch %lu file_post_fa %lu file_post_pages %lu "
++		   "hw_prefill_maps %lu hw_prefill_pages %lu "
++		   "mprotect_coalesced %lu asid_switches %lu\n",
++		   kw_hw_mmu_gran, kw_fault_around_win_pages,
++		   tot[KW_FSTAT_ANON_BATCH], tot[KW_FSTAT_ANON_PAGES],
++		   tot[KW_FSTAT_ZERO_BATCH], tot[KW_FSTAT_WP_BATCH],
++		   tot[KW_FSTAT_FILE_POST_FA], tot[KW_FSTAT_FILE_POST_PAGES],
++		   tot[KW_FSTAT_HW_PREFILL_MAPS], tot[KW_FSTAT_HW_PREFILL_PAGES],
++		   tot[KW_FSTAT_MPROTECT_COALESCED], tot[KW_FSTAT_ASID_SWITCHES]);
++	return 0;
++}
++
++static int __init kw_fault_proc_init(void)
++{
++	proc_create_single("kwfault", 0444, NULL, kw_fault_proc_show);
++	return 0;
++}
++fs_initcall(kw_fault_proc_init);
++
++static inline void kw_hw_mmu_reset_if_kernel_mapped(void)
++{
++	if (unlikely(this_cpu_read(kw_hw_mmu_kernel_mapped))) {
++		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		if (kw_hw_mmu_gran)
++			kw_host_jit_mmu(KW_MMU_OP_RESET, 0, 0, 0);
++	}
++}
+ 
+ static int __init kw_va_low_param(char *arg)
+ {
+@@ -245,9 +440,20 @@ static int __init kw_cpu_setup(void)
+ 				kw_hw_perms[0] = perm;
+ 				if (kw_va_low)
+ 					mmap_rnd_bits = min(mmap_rnd_bits, 12);
+-				pr_info("kwemu: hardware MMU enabled (granularity %u B, 4 GiB aperture%s)\n",
++				if (kw_fault_around_param_bytes < 0) {
++					unsigned int win = clamp_t(unsigned int,
++								   kw_hw_mmu_gran,
++								   SZ_16K, SZ_64K);
++					kw_fault_around_win_pages = win >> PAGE_SHIFT;
++					kw_sync_fault_around_bytes(max_t(unsigned long,
++									 SZ_64K, win));
++				} else if (kw_fault_around_param_bytes > 0) {
++					kw_sync_fault_around_bytes(kw_fault_around_param_bytes);
++				}
++				pr_info("kwemu: hardware MMU enabled (granularity %u B, 4 GiB aperture%s, fault_around %u KiB)\n",
+ 					kw_hw_mmu_gran,
+-					kw_va_low ? ", low VA" : "");
++					kw_va_low ? ", low VA" : "",
++					(kw_fault_around_win_pages << PAGE_SHIFT) >> 10);
+ #ifdef CONFIG_SMP
+ 				{
+ 					int c;
+@@ -392,6 +598,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	smp_mb();
+ 	this_cpu_write(kw_tlb_stale, 0);
+ 	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_hw_mmu_reset_if_kernel_mapped();
+ 	kw_uaccess_invalidate_local();
+ 	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
+ #else
+@@ -409,6 +616,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	kw_tlb_lazy = 0;
+ 	kw_tlb_stale = 0;
+ 	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_hw_mmu_reset_if_kernel_mapped();
+ 	kw_uaccess_invalidate_local();
+ #endif
+ 	kw_loaded_mm = next;
+@@ -438,6 +646,15 @@ static void kw_flush_local(void *info)
+ 	}
+ 	if (f->end) {
+ 		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
++		if (unlikely(this_cpu_read(kw_hw_mmu_kernel_mapped)) &&
++		    kw_hw_mmu_gran && f->start < KW_HW_VA_LIMIT && f->end > f->start) {
++			u64 eff_end = min_t(u64, f->end, KW_HW_VA_LIMIT);
++			u64 lo = ALIGN_DOWN((u64)f->start, kw_hw_mmu_gran);
++			u64 hi = min_t(u64, ALIGN(eff_end, kw_hw_mmu_gran), KW_HW_VA_LIMIT);
++
++			if (hi > lo)
++				kw_host_jit_mmu(KW_MMU_OP_UNMAP, lo, hi - lo, 0);
++		}
+ 		kw_uaccess_invalidate_range(f->start, f->end);
+ 	} else {
+ 		kw_flush_tlb_all(wasm_kw_cpu);
+@@ -596,6 +813,7 @@ void flush_tlb_all(void)
+ 		return;
+ 	}
+ 	kw_flush_tlb_all(wasm_kw_cpu);
++	kw_hw_mmu_reset_if_kernel_mapped();
+ }
+ 
+ void flush_tlb_mm(struct mm_struct *mm)
+@@ -607,6 +825,7 @@ void flush_tlb_mm(struct mm_struct *mm)
+ 			return;
+ 		}
+ 		kw_flush_tlb_all(wasm_kw_cpu);
++		kw_hw_mmu_reset_if_kernel_mapped();
+ 	}
+ }
+ 
+@@ -620,11 +839,29 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ 	}
+ }
+ 
++static inline void kw_hw_mmu_unmap_if_kernel_mapped(unsigned long start,
++						    unsigned long end)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	u64 eff_end, lo, hi;
++
++	if (likely(!this_cpu_read(kw_hw_mmu_kernel_mapped)) || !gran)
++		return;
++	if (start >= KW_HW_VA_LIMIT || end <= start)
++		return;
++	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
++	lo = ALIGN_DOWN((u64)start, gran);
++	hi = min_t(u64, ALIGN(eff_end, gran), KW_HW_VA_LIMIT);
++	if (hi > lo)
++		kw_host_jit_mmu(KW_MMU_OP_UNMAP, lo, hi - lo, 0);
++}
++
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 		     unsigned long end)
+ {
+ 	if (vma->vm_mm == kw_loaded_mm) {
+ 		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		kw_hw_mmu_unmap_if_kernel_mapped(start, end);
+ 		kw_uaccess_invalidate_range(start, end);
+ 	}
+ 	if ((vma->vm_flags & VM_EXEC) && end > start)
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -85,6 +85,9 @@
+ #include <asm/mmu_context.h>
+ #include <asm/tlb.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_WASM
++#include <asm/kwcpu.h>
++#endif
+ 
+ #include "pgalloc-track.h"
+ #include "internal.h"
+@@ -4294,6 +4297,8 @@ static int kw_try_batch_wp_page(struct vm_fault *vmf)
+ 		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
+ 		set_ptes(mm, base, vmf->pte, entry, nr);
+ 		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		kw_hw_mmu_prefill_range(mm, base, nr, page_to_pfn(page), true);
++		kw_fault_stat_add(KW_FSTAT_WP_BATCH, 1);
+ 
+ 		for (i = 0; i < nr; i++) {
+ 			if (old_pages[i])
+@@ -5952,6 +5957,9 @@ static int kw_try_batch_anon_page(struct vm_fault *vmf)
+ 		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
+ 		set_ptes(mm, base, vmf->pte, entry, nr);
+ 		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		kw_hw_mmu_prefill_range(mm, base, nr, page_to_pfn(page), true);
++		kw_fault_stat_add(KW_FSTAT_ANON_BATCH, 1);
++		kw_fault_stat_add(KW_FSTAT_ANON_PAGES, nr);
+ 		add_mm_counter(mm, MM_ANONPAGES, nr);
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		if (pre_present)
+@@ -6010,6 +6018,7 @@ static int kw_try_batch_anon_zero_read(struct vm_fault *vmf)
+ 			set_pte_at(mm, base + ((unsigned long)i << PAGE_SHIFT),
+ 				   vmf->pte + i, entry);
+ 		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		kw_fault_stat_add(KW_FSTAT_ZERO_BATCH, 1);
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		return 0;
+ 	}
+@@ -6491,6 +6500,15 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ static unsigned long fault_around_pages __read_mostly =
+ 	65536 >> PAGE_SHIFT;
+ 
++#ifdef CONFIG_WASM
++void kw_sync_fault_around_bytes(unsigned long bytes)
++{
++	bytes = clamp_t(unsigned long, rounddown_pow_of_two(bytes),
++			PAGE_SIZE, (unsigned long)PTRS_PER_PTE << PAGE_SHIFT);
++	WRITE_ONCE(fault_around_pages, bytes >> PAGE_SHIFT);
++}
++#endif
++
+ #ifdef CONFIG_DEBUG_FS
+ static int fault_around_bytes_get(void *data, u64 *val)
+ {
+@@ -6594,6 +6612,75 @@ static inline bool should_fault_around(struct vm_fault *vmf)
+ 	return fault_around_pages > 1;
+ }
+ 
++#ifdef CONFIG_WASM
++/*
++ * Post-readahead host-granularity fault_around for file-backed VMAs (.so,
++ * erofs, ext4): when cold cache caused the pre-fault do_fault_around() to
++ * return 0, __do_fault() -> filemap_fault() -> do_sync_mmap_readahead() has
++ * just populated 4..32 adjacent pages into the page cache while finish_fault()
++ * mapped only 1 PTE. Map the surrounding host-granularity window (16 KiB on
++ * Apple Silicon / 64 KiB on Windows) immediately in one PTL lock and prefill
++ * contiguous aligned host granules via one single MMU_OP_MAP.
++ */
++static void kw_post_read_fault_around(struct vm_fault *vmf)
++{
++	unsigned int win_pages = READ_ONCE(kw_fault_around_win_pages);
++	pgoff_t pte_off, vma_off, from_pte, to_pte;
++	unsigned long base_va;
++	unsigned int span_pages;
++
++	if (win_pages <= 1 || !should_fault_around(vmf))
++		return;
++	if (pmd_none(*vmf->pmd))
++		return;
++
++	pte_off = pte_index(vmf->address);
++	vma_off = vmf->pgoff - vma_start_pgoff(vmf->vma);
++	from_pte = max(ALIGN_DOWN(pte_off, (pgoff_t)win_pages),
++		       pte_off - min(pte_off, vma_off));
++	to_pte = min3(from_pte + (pgoff_t)win_pages, (pgoff_t)PTRS_PER_PTE,
++		      pte_off + vma_pages(vmf->vma) - vma_off) - 1;
++	if (to_pte <= from_pte)
++		return;
++
++	vmf->prealloc_pte = NULL;
++	rcu_read_lock();
++	vmf->vma->vm_ops->map_pages(vmf,
++				    vmf->pgoff + from_pte - pte_off,
++				    vmf->pgoff + to_pte - pte_off);
++	rcu_read_unlock();
++
++	span_pages = (unsigned int)(to_pte - from_pte + 1);
++	base_va = (vmf->address & PMD_MASK) + ((unsigned long)from_pte << PAGE_SHIFT);
++	kw_fault_stat_add(KW_FSTAT_FILE_POST_FA, 1);
++	kw_fault_stat_add(KW_FSTAT_FILE_POST_PAGES, span_pages);
++	kw_hw_mmu_prefill_ptes(vmf->vma->vm_mm, base_va, span_pages, false);
++}
++
++static void kw_warm_fault_around_prefill(struct vm_fault *vmf)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	unsigned int step;
++	pgoff_t pte_off, vma_off, from_pte, to_pte;
++	unsigned long base_va;
++
++	if (likely(!gran))
++		return;
++	step = gran >> PAGE_SHIFT;
++	pte_off = pte_index(vmf->address);
++	vma_off = vmf->pgoff - vma_start_pgoff(vmf->vma);
++	from_pte = max(ALIGN_DOWN(pte_off, (pgoff_t)step),
++		       pte_off - min(pte_off, vma_off));
++	to_pte = min3(from_pte + (pgoff_t)step, (pgoff_t)PTRS_PER_PTE,
++		      pte_off + vma_pages(vmf->vma) - vma_off) - 1;
++	if (to_pte + 1 - from_pte < step)
++		return;
++	base_va = (vmf->address & PMD_MASK) + ((unsigned long)from_pte << PAGE_SHIFT);
++	kw_hw_mmu_prefill_ptes(vmf->vma->vm_mm, base_va,
++			       (unsigned int)(to_pte - from_pte + 1), false);
++}
++#endif
++
+ static vm_fault_t do_read_fault(struct vm_fault *vmf)
+ {
+ 	vm_fault_t ret = 0;
+@@ -6606,8 +6693,13 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
+ 	 */
+ 	if (should_fault_around(vmf)) {
+ 		ret = do_fault_around(vmf);
+-		if (ret)
++		if (ret) {
++#ifdef CONFIG_WASM
++			if (ret & VM_FAULT_NOPAGE)
++				kw_warm_fault_around_prefill(vmf);
++#endif
+ 			return ret;
++		}
+ 	}
+ 
+ 	ret = vmf_can_call_fault(vmf);
+@@ -6623,6 +6715,10 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
+ 	folio_unlock(folio);
+ 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
+ 		folio_put(folio);
++#ifdef CONFIG_WASM
++	else
++		kw_post_read_fault_around(vmf);
++#endif
+ 	return ret;
+ }
+ 

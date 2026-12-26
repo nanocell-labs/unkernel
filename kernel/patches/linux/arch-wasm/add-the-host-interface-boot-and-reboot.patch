@@ -21,14 +21,14 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/panic.h      |  15 ++
  arch/wasm/include/asm/random.h     |   8 +
  arch/wasm/include/asm/wasi.h       | 143 +++++++++++
- arch/wasm/include/asm/wasm.h       | 134 ++++++++++
+ arch/wasm/include/asm/wasm.h       | 146 +++++++++++
  arch/wasm/include/uapi/asm/setup.h |   8 +
  arch/wasm/kernel/head.S            |  45 ++++
  arch/wasm/kernel/random.c          |  19 ++
  arch/wasm/kernel/reboot.c          |  46 ++++
  arch/wasm/kernel/setup.c           |  72 ++++++
  arch/wasm/kernel/wasi.c            | 389 +++++++++++++++++++++++++++++
- 10 files changed, 879 insertions(+)
+ 10 files changed, 891 insertions(+)
  create mode 100644 arch/wasm/include/asm/panic.h
  create mode 100644 arch/wasm/include/asm/random.h
  create mode 100644 arch/wasm/include/asm/wasi.h
@@ -225,7 +225,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,146 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -355,6 +355,18 @@ new file mode 100644
 + */
 +long kw_host_call(long (*fn)(void *), void *arg);
 +#endif
++
++/*
++ * Hint to the host that guest physical memory [@addr, @addr + @len) is free
++ * and its backing pages may be discarded (madvise/fallocate/DiscardVirtualMemory).
++ * Must not suspend; returns 0 on success or negative errno.
++ */
++int wasm_mem_discard(u64 addr, u64 len)
++	__unkernel_import(wasm_mem_discard);
++
++/* arch/wasm/mm/balloon.c: discard free physical ranges and trigger reporting. */
++void kw_balloon_discard(phys_addr_t addr, size_t len);
++void kw_balloon_notify(void);
 +
 +/* Bits set by the host in wasm_host_irqs (see irq.h). */
 +extern u32 wasm_host_irqs;

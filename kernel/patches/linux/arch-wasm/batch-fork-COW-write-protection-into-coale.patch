@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 16:01:04 +0000
+Subject: [PATCH] arch/wasm: batch fork() COW write-protection into coalesced
+ range flushes
+
+Coalesce contiguous newly write-protected guest VA spans per COW VMA during
+copy_page_range() in a spinlock-free per-call batch buffer, then flush each
+contiguous span once after page-table locks are released via a single
+inward-aligned MMU_OP_PROTECT(R) (unmapping partial head/tail host granules
+to preserve exact 4 KiB sub-page protection) plus range TLB/uaccess flush.
+
+Skip the redundant whole-mm flush_tlb_mm(oldmm) at the end of dup_mmap() on
+success since every newly write-protected COW span has already been flushed
+across all CPUs, preserving warm RO text/shared-library TLB and memory-1
+entries. Expose fork_wp_pages, fork_wp_batches, and fork_wp_hw_protect in
+/proc/kwfault.
+---
+ arch/wasm/include/asm/kwcpu.h     |   3 +
+ arch/wasm/include/asm/processor.h |   2 +
+ arch/wasm/include/asm/tlbflush.h  |  19 +++
+ arch/wasm/mm/tlb.c                | 229 ++++++++++++++++++++++++++----
+ mm/memory.c                       |  12 ++
+ mm/mmap.c                         |   5 +
+ 6 files changed, 243 insertions(+), 27 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -48,6 +48,9 @@ enum kw_fault_stat_kind {
+ 	KW_FSTAT_HW_PREFILL_PAGES,
+ 	KW_FSTAT_MPROTECT_COALESCED,
+ 	KW_FSTAT_ASID_SWITCHES,
++	KW_FSTAT_FORK_WP_PAGES,
++	KW_FSTAT_FORK_WP_BATCHES,
++	KW_FSTAT_FORK_WP_HW_PROTECT,
+ 	KW_FSTAT_NR,
+ };
+ void kw_fault_stat_add(enum kw_fault_stat_kind kind, unsigned long delta);
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -38,6 +38,7 @@ extern int kw_va_low;
+ 
+ struct task_struct;
+ struct pt_regs;
++struct kw_fork_wp_batch;
+ 
+ #ifdef CONFIG_SMP
+ /*
+@@ -65,6 +66,7 @@ struct thread_struct {
+ 	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
+ 	void *park_arg;
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
++	struct kw_fork_wp_batch *fork_wp;
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
+--- a/arch/wasm/include/asm/tlbflush.h
++++ b/arch/wasm/include/asm/tlbflush.h
+@@ -17,6 +17,25 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ void kw_mprotect_coalesce_flush(struct mm_struct *mm, unsigned long start,
+ 				unsigned long end, unsigned long prot);
+ 
++/* Batched fork() COW write-protection range coalescing (mm/memory.c, tlb.c). */
++#define KW_FORK_WP_MAX_SPANS	16U
++struct kw_fork_wp_span {
++	unsigned long start;
++	unsigned long end;
++};
++struct kw_fork_wp_batch {
++	struct mm_struct *mm;
++	struct kw_fork_wp_span spans[KW_FORK_WP_MAX_SPANS];
++	unsigned int nr_spans;
++	bool overflow;
++	unsigned long pages;
++	unsigned long batches;
++};
++void kw_fork_wp_begin(struct kw_fork_wp_batch *b, struct mm_struct *mm);
++void kw_fork_wp_record(struct mm_struct *mm, unsigned long addr,
++		       unsigned int nr);
++void kw_fork_wp_end(struct kw_fork_wp_batch *b);
++
+ /* Software uaccess page-cache invalidation hooks (mm/fault.c). */
+ void kw_uaccess_invalidate_local(void);
+ void kw_uaccess_invalidate_range(unsigned long start, unsigned long end);
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -227,13 +227,16 @@ static int kw_fault_proc_show(struct seq_file *m, void *v)
+ 		   "gran %u win_pages %u anon_batch %lu anon_pages %lu "
+ 		   "zero_batch %lu wp_batch %lu file_post_fa %lu file_post_pages %lu "
+ 		   "hw_prefill_maps %lu hw_prefill_pages %lu "
+-		   "mprotect_coalesced %lu asid_switches %lu\n",
++		   "mprotect_coalesced %lu asid_switches %lu "
++		   "fork_wp_pages %lu fork_wp_batches %lu fork_wp_hw_protect %lu\n",
+ 		   kw_hw_mmu_gran, kw_fault_around_win_pages,
+ 		   tot[KW_FSTAT_ANON_BATCH], tot[KW_FSTAT_ANON_PAGES],
+ 		   tot[KW_FSTAT_ZERO_BATCH], tot[KW_FSTAT_WP_BATCH],
+ 		   tot[KW_FSTAT_FILE_POST_FA], tot[KW_FSTAT_FILE_POST_PAGES],
+ 		   tot[KW_FSTAT_HW_PREFILL_MAPS], tot[KW_FSTAT_HW_PREFILL_PAGES],
+-		   tot[KW_FSTAT_MPROTECT_COALESCED], tot[KW_FSTAT_ASID_SWITCHES]);
++		   tot[KW_FSTAT_MPROTECT_COALESCED], tot[KW_FSTAT_ASID_SWITCHES],
++		   tot[KW_FSTAT_FORK_WP_PAGES], tot[KW_FSTAT_FORK_WP_BATCHES],
++		   tot[KW_FSTAT_FORK_WP_HW_PROTECT]);
+ 	return 0;
+ }
+ 
+@@ -305,6 +308,107 @@ void kw_mprotect_coalesce_flush(struct mm_struct *mm, unsigned long start,
+ 		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_MPROTECT_COALESCED]);
+ }
+ 
++/*
++ * Unmap only host granules in [start, end) that are NOT tracked as live in
++ * kwemu's hw_perm[] bitmap (i.e. all (gran >> PAGE_SHIFT) sub-pages have
++ * (perm[vpn + k] & 3) == 0). Must be called AFTER kw_flush_tlb_range(), which
++ * already reconciled every kwemu-owned granule in memory 1; blindly unmapping
++ * a kwemu-owned granule behind kwemu's back leaves hw_perm[] live over a
++ * PROT_NONE memory-1 slot and traps on the next JIT load.
++ */
++static void kw_hw_mmu_unmap_unowned_range(unsigned long start,
++					  unsigned long end)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	const u8 *perm;
++	unsigned int step;
++	u64 eff_end, lo, hi, va, run_start = 0, run_len = 0;
++
++	if (likely(!this_cpu_read(kw_hw_mmu_kernel_mapped)) || !gran)
++		return;
++	if (start >= KW_HW_VA_LIMIT || end <= start)
++		return;
++	perm = (const u8 *)kw_hw_perms[raw_smp_processor_id()];
++	if (unlikely(!perm))
++		return;
++
++	step = gran >> PAGE_SHIFT;
++	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
++	lo = ALIGN_DOWN((u64)start, gran);
++	hi = min_t(u64, ALIGN(eff_end, gran), KW_HW_VA_LIMIT);
++
++	for (va = lo; va < hi; va += gran) {
++		u64 vpn = va >> PAGE_SHIFT;
++		unsigned int k;
++		bool owned = false;
++
++		for (k = 0; k < step; k++) {
++			if (READ_ONCE(perm[vpn + k]) & 3U) {
++				owned = true;
++				break;
++			}
++		}
++		if (!owned) {
++			if (!run_len)
++				run_start = va;
++			run_len += gran;
++		} else if (run_len) {
++			kw_host_jit_mmu(KW_MMU_OP_UNMAP, run_start, run_len, 0);
++			run_len = 0;
++		}
++	}
++	if (run_len)
++		kw_host_jit_mmu(KW_MMU_OP_UNMAP, run_start, run_len, 0);
++}
++
++/*
++ * Downgrade a contiguous newly write-protected fork() COW guest VA span to
++ * read-only in ONE single MMU_OP_PROTECT call over the inward-aligned full
++ * host-granule span. Partial head/tail granules are reconciled by
++ * kw_flush_tlb_range() plus kw_hw_mmu_unmap_unowned_partial() afterwards so
++ * we never unmap a kwemu-owned granule behind kwemu's back.
++ */
++static void kw_hw_mmu_protect_ro_span(unsigned long start, unsigned long end)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	u64 eff_end, lo, hi;
++
++	if (likely(!gran) || start >= KW_HW_VA_LIMIT || end <= start)
++		return;
++	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
++	lo = ALIGN((u64)start, gran);
++	hi = ALIGN_DOWN(eff_end, gran);
++
++	if (hi > lo) {
++		if (kw_host_jit_mmu(KW_MMU_OP_PROTECT, lo, hi - lo,
++				    KW_MMU_PROT_R) == 1)
++			this_cpu_inc(kw_fault_stats.v[KW_FSTAT_FORK_WP_HW_PROTECT]);
++	}
++}
++
++static void kw_hw_mmu_unmap_unowned_partial(unsigned long start,
++					    unsigned long end)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	u64 eff_end, head_g = 0;
++
++	if (likely(!this_cpu_read(kw_hw_mmu_kernel_mapped)) || !gran)
++		return;
++	if (start >= KW_HW_VA_LIMIT || end <= start)
++		return;
++	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
++	if (!IS_ALIGNED(start, gran)) {
++		head_g = ALIGN_DOWN((u64)start, gran);
++		kw_hw_mmu_unmap_unowned_range(head_g, head_g + gran);
++	}
++	if (!IS_ALIGNED(eff_end, gran)) {
++		u64 tail_g = ALIGN_DOWN(eff_end - 1, gran);
++
++		if (IS_ALIGNED(start, gran) || tail_g != head_g)
++			kw_hw_mmu_unmap_unowned_range(tail_g, tail_g + gran);
++	}
++}
++
+ static inline void kw_hw_mmu_reset_if_kernel_mapped(void)
+ {
+ 	if (unlikely(this_cpu_read(kw_hw_mmu_kernel_mapped))) {
+@@ -712,6 +816,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ struct kw_flush {
+ 	struct mm_struct *mm;	/* NULL: every mm */
+ 	unsigned long start, end;	/* end 0: the whole mm */
++	bool wp_protect;
+ };
+ 
+ static void kw_flush_local(void *info)
+@@ -731,19 +836,17 @@ static void kw_flush_local(void *info)
+ 		return;
+ 	}
+ 	if (f->end) {
++		if (f->wp_protect)
++			kw_hw_mmu_protect_ro_span(f->start, f->end);
+ 		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
+-		if (unlikely(this_cpu_read(kw_hw_mmu_kernel_mapped)) &&
+-		    kw_hw_mmu_gran && f->start < KW_HW_VA_LIMIT && f->end > f->start) {
+-			u64 eff_end = min_t(u64, f->end, KW_HW_VA_LIMIT);
+-			u64 lo = ALIGN_DOWN((u64)f->start, kw_hw_mmu_gran);
+-			u64 hi = min_t(u64, ALIGN(eff_end, kw_hw_mmu_gran), KW_HW_VA_LIMIT);
+-
+-			if (hi > lo)
+-				kw_host_jit_mmu(KW_MMU_OP_UNMAP, lo, hi - lo, 0);
+-		}
++		if (f->wp_protect)
++			kw_hw_mmu_unmap_unowned_partial(f->start, f->end);
++		else
++			kw_hw_mmu_unmap_unowned_range(f->start, f->end);
+ 		kw_uaccess_invalidate_range(f->start, f->end);
+ 	} else {
+ 		kw_flush_tlb_all(wasm_kw_cpu);
++		kw_hw_mmu_reset_if_kernel_mapped();
+ 		kw_uaccess_invalidate_local();
+ 	}
+ }
+@@ -918,28 +1021,18 @@ void flush_tlb_mm(struct mm_struct *mm)
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ {
+ 	if (vma->vm_mm == kw_loaded_mm) {
+-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-				   (addr & PAGE_MASK) + PAGE_SIZE);
+-		kw_uaccess_invalidate_range(addr & PAGE_MASK,
+-					    (addr & PAGE_MASK) + PAGE_SIZE);
++		unsigned long page = addr & PAGE_MASK;
++
++		kw_flush_tlb_range(wasm_kw_cpu, page, page + PAGE_SIZE);
++		kw_hw_mmu_unmap_unowned_range(page, page + PAGE_SIZE);
++		kw_uaccess_invalidate_range(page, page + PAGE_SIZE);
+ 	}
+ }
+ 
+ static inline void kw_hw_mmu_unmap_if_kernel_mapped(unsigned long start,
+ 						    unsigned long end)
+ {
+-	unsigned int gran = kw_hw_mmu_gran;
+-	u64 eff_end, lo, hi;
+-
+-	if (likely(!this_cpu_read(kw_hw_mmu_kernel_mapped)) || !gran)
+-		return;
+-	if (start >= KW_HW_VA_LIMIT || end <= start)
+-		return;
+-	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
+-	lo = ALIGN_DOWN((u64)start, gran);
+-	hi = min_t(u64, ALIGN(eff_end, gran), KW_HW_VA_LIMIT);
+-	if (hi > lo)
+-		kw_host_jit_mmu(KW_MMU_OP_UNMAP, lo, hi - lo, 0);
++	kw_hw_mmu_unmap_unowned_range(start, end);
+ }
+ 
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+@@ -993,6 +1086,88 @@ void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
+ }
+ 
+ /* mm teardown: never leave the emulator pointing at a freed page table. */
++
++static void kw_fork_wp_flush_span(struct mm_struct *mm,
++				  unsigned long start, unsigned long end)
++{
++	if (end <= start)
++		return;
++#ifdef CONFIG_SMP
++	{
++		struct kw_flush f = {
++			.mm = mm,
++			.start = start,
++			.end = end,
++			.wp_protect = true,
++		};
++
++		kw_flush_cpus(mm_cpumask(mm), &f);
++	}
++#else
++	if (mm == kw_loaded_mm) {
++		kw_hw_mmu_protect_ro_span(start, end);
++		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		kw_hw_mmu_unmap_unowned_partial(start, end);
++		kw_uaccess_invalidate_range(start, end);
++	}
++#endif
++}
++
++void kw_fork_wp_begin(struct kw_fork_wp_batch *b, struct mm_struct *mm)
++{
++	b->mm = mm;
++	b->nr_spans = 0;
++	b->overflow = false;
++	b->pages = 0;
++	b->batches = 0;
++	current->thread.fork_wp = b;
++}
++
++void kw_fork_wp_record(struct mm_struct *mm, unsigned long addr,
++		       unsigned int nr)
++{
++	struct kw_fork_wp_batch *b = current->thread.fork_wp;
++	unsigned long end = addr + ((unsigned long)nr << PAGE_SHIFT);
++
++	if (unlikely(!b || b->mm != mm || !nr))
++		return;
++	b->pages += nr;
++	if (unlikely(b->overflow))
++		return;
++	if (b->nr_spans && b->spans[b->nr_spans - 1].end == addr) {
++		b->spans[b->nr_spans - 1].end = end;
++		return;
++	}
++	if (b->nr_spans < KW_FORK_WP_MAX_SPANS) {
++		b->spans[b->nr_spans].start = addr;
++		b->spans[b->nr_spans].end = end;
++		b->nr_spans++;
++	} else {
++		b->overflow = true;
++	}
++}
++
++void kw_fork_wp_end(struct kw_fork_wp_batch *b)
++{
++	unsigned int i;
++
++	current->thread.fork_wp = NULL;
++	if (!b->pages)
++		return;
++	if (unlikely(b->overflow)) {
++		flush_tlb_mm(b->mm);
++		b->batches = 1;
++	} else {
++		for (i = 0; i < b->nr_spans; i++) {
++			kw_fork_wp_flush_span(b->mm, b->spans[i].start,
++					      b->spans[i].end);
++			b->batches++;
++		}
++	}
++	this_cpu_add(kw_fault_stats.v[KW_FSTAT_FORK_WP_PAGES], b->pages);
++	this_cpu_add(kw_fault_stats.v[KW_FSTAT_FORK_WP_BATCHES], b->batches);
++}
++
+ void kw_mm_release(struct mm_struct *mm)
+ {
+ 	kw_elf_notify_mm_exit(mm);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1155,6 +1155,9 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
+ 	/* If it's a COW mapping, write protect it both processes. */
+ 	if (vma_is_cow_mapping(src_vma) && writable) {
+ 		wrprotect_ptes(src_mm, addr, src_pte, nr);
++#ifdef CONFIG_WASM
++		kw_fork_wp_record(src_mm, addr, nr);
++#endif
+ 		pte = pte_wrprotect(pte);
+ 	}
+ 
+@@ -1575,6 +1578,9 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 	struct mm_struct *dst_mm = dst_vma->vm_mm;
+ 	struct mm_struct *src_mm = src_vma->vm_mm;
+ 	struct mmu_notifier_range range;
++#ifdef CONFIG_WASM
++	struct kw_fork_wp_batch kw_wp;
++#endif
+ 	unsigned long next;
+ 	bool is_cow;
+ 	int ret;
+@@ -1606,6 +1612,9 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 		 */
+ 		vma_assert_write_locked(src_vma);
+ 		raw_write_seqcount_begin(&src_mm->write_protect_seq);
++#ifdef CONFIG_WASM
++		kw_fork_wp_begin(&kw_wp, src_mm);
++#endif
+ 	}
+ 
+ 	ret = 0;
+@@ -1623,6 +1632,9 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
+ 
+ 	if (is_cow) {
++#ifdef CONFIG_WASM
++		kw_fork_wp_end(&kw_wp);
++#endif
+ 		raw_write_seqcount_end(&src_mm->write_protect_seq);
+ 		mmu_notifier_invalidate_range_end(&range);
+ 	}
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1875,7 +1875,12 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
+ 	}
+ out:
+ 	mmap_write_unlock(mm);
++#ifdef CONFIG_WASM
++	if (unlikely(retval))
++		flush_tlb_mm(oldmm);
++#else
+ 	flush_tlb_mm(oldmm);
++#endif
+ 	mmap_write_unlock(oldmm);
+ 	if (!retval)
+ 		dup_userfaultfd_complete(&uf);

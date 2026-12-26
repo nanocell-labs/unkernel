@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 293 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  49 ++++++
- 2 files changed, 342 insertions(+)
+ arch/wasm/configs/kw_defconfig  | 238 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_smp.config |  49 +++++++
+ 2 files changed, 287 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,238 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -76,12 +76,13 @@ new file mode 100644
 +# CONFIG_RD_LZO is not set
 +# CONFIG_RD_LZ4 is not set
 +# CONFIG_RD_ZSTD is not set
-+CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
++# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 +CONFIG_EXPERT=y
 +CONFIG_KCMP=y
 +CONFIG_USERFAULTFD=y
 +# CONFIG_KALLSYMS is not set
-+# CONFIG_IO_URING is not set
++CONFIG_IO_URING=y
 +# CONFIG_BPF_SYSCALL is not set
 +# ELF core dumps, their notes from the ptrace regsets (gdb prog core)
 +CONFIG_COREDUMP=y
@@ -146,10 +147,8 @@ new file mode 100644
 +CONFIG_VSOCKETS_DIAG=y
 +# CONFIG_VSOCKETS_LOOPBACK is not set
 +CONFIG_KWVSOCK=y
-+# Bluetooth: hci0 while the host has a controller attached (kwbt); the
-+# core with LE and BR/EDR, no RFCOMM, BNEP, HIDP or vendor drivers
-+CONFIG_BT=y
-+CONFIG_BT_KWBT=y
++# Bluetooth disabled for smaller vmlinux32.wasm
++# CONFIG_BT is not set
 +# CONFIG_IPV6 is not set
 +# CONFIG_WIRELESS is not set
 +# CONFIG_ETHTOOL_NETLINK is not set
@@ -195,17 +194,13 @@ new file mode 100644
 +CONFIG_FB_KWFB=y
 +# kwshm: the host reads and writes shmem files in place, /dev/kwshm
 +CONFIG_KWSHM=y
-+# /dev/udmabuf: dma-bufs from memfds (lavapipe exports its images so)
-+CONFIG_UDMABUF=y
-+# kwsnd: ALSA playback when the host has audio, plus OSS /dev/dsp for SDL 1.2,
-+# and the PCM timer, which alsa-lib's dmix waits on: with it programs share
-+# the card without a sound server
++# kwaccel: paravirt host crypto & zstd offload, /dev/kwaccel
++CONFIG_KWACCEL=y
++# CONFIG_UDMABUF is not set
++# kwsnd: ALSA playback and PCM timer (/dev/snd/timer); OSS emulation off
 +CONFIG_SOUND=y
 +CONFIG_SND=y
-+CONFIG_SND_OSSEMUL=y
-+# CONFIG_SND_MIXER_OSS is not set
-+CONFIG_SND_PCM_OSS=y
-+# CONFIG_SND_PCM_OSS_PLUGINS is not set
++# CONFIG_SND_OSSEMUL is not set
 +CONFIG_SND_PCM_TIMER=y
 +# CONFIG_SND_PROC_FS is not set
 +# CONFIG_SND_CTL_FAST_LOOKUP is not set
@@ -221,50 +216,15 @@ new file mode 100644
 +# CONFIG_MEDIA_CAMERA_SUPPORT is not set
 +# CONFIG_MEDIA_PLATFORM_SUPPORT is not set
 +CONFIG_VIDEO_KWCAM=y
-+# kwusb: the host's USB devices (WebUSB in a browser) on a virtual host
-+# controller, for usbfs programs (libusb: adb, fastboot, dfu-util,
-+# openocd, rtl-sdr) and USB serial adapters (/dev/ttyUSB*: FTDI, CP210x,
-+# CH34x, PL2303). No class drivers for what WebUSB cannot claim (HID,
-+# storage, audio, video), and no cdc_acm: kwserial's ports are ttyACM
-+CONFIG_USB_SUPPORT=y
-+CONFIG_USB=y
-+CONFIG_USB_KWUSB_HCD=y
-+CONFIG_USB_SERIAL=y
-+CONFIG_USB_SERIAL_FTDI_SIO=y
-+CONFIG_USB_SERIAL_CP210X=y
-+CONFIG_USB_SERIAL_CH341=y
-+CONFIG_USB_SERIAL_PL2303=y
-+# menus with nothing on in them
-+# CONFIG_USB_NET_DRIVERS is not set
-+# CONFIG_SND_USB is not set
-+# kwvirtio: virtio devices of the host (only virtio-gpu so far), when it
-+# offers them; no other virtio transport or device driver
-+CONFIG_VIRTIO_MENU=y
-+CONFIG_KWVIRTIO=y
-+# CONFIG_VIRTIO_BALLOON is not set
-+# CONFIG_VIRTIO_INPUT is not set
-+# CONFIG_VIRTIO_MMIO is not set
-+# /dev/dri/card0 (virtio_gpu, KMS and GEM shmem objects) when the host
-+# offers virtio-gpu; no fbdev emulation (kwfb is /dev/fb0), no panic screen
-+CONFIG_DRM=y
-+# CONFIG_DRM_FBDEV_EMULATION is not set
-+# CONFIG_DRM_PANIC is not set
-+CONFIG_DRM_VIRTIO_GPU=y
-+CONFIG_DRM_VIRTIO_GPU_KMS=y
-+# what DRM would bring along for hardware displays: I2C (DDC), the HDMI
-+# infoframe library, panels and the panel bridge, and devmem TCP (dma-buf)
-+# CONFIG_DRM_DDC is not set
-+# CONFIG_DRM_HDMI_INFOFRAMES is not set
-+# CONFIG_DRM_PANEL_BRIDGE is not set
-+# CONFIG_NET_DEVMEM is not set
++# USB, virtio-gpu and DRM disabled for smaller vmlinux32.wasm
++# CONFIG_USB_SUPPORT is not set
++# CONFIG_VIRTIO_MENU is not set
++# CONFIG_DRM is not set
 +# CONFIG_VHOST_MENU is not set
 +CONFIG_EXT4_FS=y
 +CONFIG_EXT4_FS_POSIX_ACL=y
 +CONFIG_EXT4_FS_SECURITY=y
-+# fs-verity on ext4: read-only files whose contents are checked against a
-+# Merkle tree on every read; such files (composefs's object stores, Android)
-+# do not open without it
-+CONFIG_FS_VERITY=y
++# CONFIG_FS_VERITY is not set
 +CONFIG_FANOTIFY=y
 +CONFIG_AUTOFS_FS=y
 +CONFIG_OVERLAY_FS=y
@@ -286,35 +246,14 @@ new file mode 100644
 +CONFIG_EROFS_FS_SECURITY=y
 +CONFIG_EROFS_FS_BACKED_BY_FILE=y
 +CONFIG_EROFS_FS_ZIP=y
-+CONFIG_EROFS_FS_ZIP_LZMA=y
++# CONFIG_EROFS_FS_ZIP_LZMA is not set
 +CONFIG_EROFS_FS_ZIP_ZSTD=y
-+# squashfs images (AppImage, snap, live images) with xattrs and every
-+# compressor the kernel has (zlib, lz4, lzo, xz, zstd; xz and zstd reuse the
-+# decompressors microLZMA and zstd above bring).
-+CONFIG_SQUASHFS=y
-+CONFIG_SQUASHFS_XATTR=y
-+CONFIG_SQUASHFS_ZLIB=y
-+CONFIG_SQUASHFS_LZ4=y
-+CONFIG_SQUASHFS_LZO=y
-+CONFIG_SQUASHFS_XZ=y
-+CONFIG_SQUASHFS_ZSTD=y
-+# Images of other systems' disks: FAT (vfat, msdos: SD-card and EFI boot
-+# partitions, floppy images; UTF-8 file names by default), exFAT, and
-+# iso9660 with Joliet and zisofs. With MBR and GPT partition tables (the
-+# defaults) on kwblk and loop devices. The NLS tables are FAT's default
-+# codepage and iocharset and UTF-8, the default for the others (Joliet's
-+# names, exFAT).
-+CONFIG_MSDOS_FS=y
-+CONFIG_VFAT_FS=y
-+CONFIG_FAT_DEFAULT_UTF8=y
-+CONFIG_EXFAT_FS=y
-+CONFIG_ISO9660_FS=y
-+CONFIG_JOLIET=y
-+CONFIG_ZISOFS=y
-+CONFIG_NLS_CODEPAGE_437=y
-+CONFIG_NLS_ISO8859_1=y
-+CONFIG_NLS_UTF8=y
-+CONFIG_NLS_DEFAULT="utf8"
++# Removable-media / extra read-only filesystems disabled for smaller vmlinux32.wasm
++# CONFIG_SQUASHFS is not set
++# CONFIG_MSDOS_FS is not set
++# CONFIG_VFAT_FS is not set
++# CONFIG_EXFAT_FS is not set
++# CONFIG_ISO9660_FS is not set
 +# 9p over a file descriptor (trans=fd), such as an AF_VSOCK socket to a file
 +# server on the host; the network file systems menu holds 9P_FS, and nothing
 +# else in it is on
@@ -333,10 +272,16 @@ new file mode 100644
 +# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
 +# CONFIG_DEBUG_MISC is not set
++# Trim slab debug & unused blk-mq I/O schedulers (kwblk uses none)
++# CONFIG_SLUB_DEBUG is not set
++# CONFIG_MQ_IOSCHED_DEADLINE is not set
++# CONFIG_MQ_IOSCHED_KYBER is not set
 +
 +# 256 KiB pageblocks, not 4 MiB: a CMA area (the reserve of kwemu's caches,
 +# arch/wasm/mm/tlb.c) is whole pageblocks
 +CONFIG_PAGE_BLOCK_MAX_ORDER=6
++# Report free 256 KiB pageblocks to the host (arch/wasm/mm/balloon.c)
++CONFIG_PAGE_REPORTING=y
 diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null

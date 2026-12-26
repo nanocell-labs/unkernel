@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:28:18 +0000
+Subject: [PATCH] arch/wasm: report 16 KiB+ free guest pages via page_reporting
+
+Lower kw_balloon page_reporting order from pageblock_order (256 KiB) to
+order 2 (16 KiB, matching Apple Silicon host page granularity, tunable via
+kw.balloon_order=), coalesce adjacent contiguous scatterlist runs before
+calling the existing zero-import wasm_mem_discard() hook, and shorten the
+default page_reporting delay on CONFIG_WASM to 200 ms so post-workload
+guest RSS reclaims automatically.
+---
+ arch/wasm/mm/balloon.c | 48 +++++++++++++++++++++++++++++++++++-------
+ mm/page_reporting.c    |  3 ++-
+ 2 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/arch/wasm/mm/balloon.c b/arch/wasm/mm/balloon.c
+--- a/arch/wasm/mm/balloon.c
++++ b/arch/wasm/mm/balloon.c
+@@ -3,10 +3,11 @@
+  * Host physical memory reclamation (balloon / free-page reporting).
+  *
+  * Uses upstream Linux page_reporting (CONFIG_PAGE_REPORTING=y) to report free
+- * buddy blocks >= pageblock_order (256 KiB on arch/wasm with
+- * CONFIG_PAGE_BLOCK_MAX_ORDER=6, an exact multiple of 4 KiB Linux, 16 KiB
+- * macOS, and 64 KiB Windows/Wasm host pages) to the host via
+- * unkernel.wasm_mem_discard(addr, len).
++ * buddy blocks >= 16 KiB (order 2 default, matching Apple Silicon 16 KiB host
++ * pages and a divisor of 64 KiB Windows/Wasm pages; tunable via
++ * kw.balloon_order=) to the host via existing unkernel.wasm_mem_discard().
++ * Adjacent contiguous runs in each scatterlist batch are coalesced before
++ * crossing to the host.
+  *
+  * Also exposes kw_balloon_discard() for kw_cache_lend() (unused kwemu CMA
+  * reserves) and kw_balloon_notify() for WASM_IRQ_DROP_CACHES.
+@@ -49,6 +50,20 @@ void kw_balloon_discard(phys_addr_t addr, size_t len)
+ }
+ 
+ #ifdef CONFIG_PAGE_REPORTING
++/* Default order 2 = 16 KiB contiguous runs (exact macOS host page granularity). */
++static unsigned int kw_balloon_order __ro_after_init = 2;
++
++static int __init kw_balloon_order_param(char *arg)
++{
++	unsigned int val;
++
++	if (!arg || kstrtouint(arg, 10, &val) || val > MAX_PAGE_ORDER)
++		return -EINVAL;
++	kw_balloon_order = val;
++	return 0;
++}
++early_param("kw.balloon_order", kw_balloon_order_param);
++
+ struct kw_balloon_sg_args {
+ 	struct scatterlist *sg;
+ 	unsigned int nents;
+@@ -59,9 +74,25 @@ static long kw_balloon_report_cpu0(void *arg)
+ 	const struct kw_balloon_sg_args *a = arg;
+ 	struct scatterlist *s;
+ 	unsigned int i;
+-
+-	for_each_sg(a->sg, s, a->nents, i)
+-		wasm_mem_discard((u64)sg_phys(s), (u64)s->length);
++	u64 run_addr = 0, run_len = 0;
++
++	for_each_sg(a->sg, s, a->nents, i) {
++		u64 addr = (u64)sg_phys(s);
++		u64 len = (u64)s->length;
++
++		if (!len)
++			continue;
++		if (run_len && addr == run_addr + run_len) {
++			run_len += len;
++			continue;
++		}
++		if (run_len)
++			wasm_mem_discard(run_addr, run_len);
++		run_addr = addr;
++		run_len = len;
++	}
++	if (run_len)
++		wasm_mem_discard(run_addr, run_len);
+ 	return 0;
+ }
+ 
+@@ -97,7 +128,8 @@ static int __init kw_balloon_init(void)
+ {
+ 	int err;
+ 
+-	kw_balloon_prdev.order = pageblock_order;
++	kw_balloon_prdev.order = min_t(unsigned int, kw_balloon_order,
++				       pageblock_order);
+ 	err = page_reporting_register(&kw_balloon_prdev);
+ 	if (err) {
+ 		pr_warn("kw_balloon: page_reporting_register failed (%d)\n", err);
+diff --git a/mm/page_reporting.c b/mm/page_reporting.c
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -48,7 +48,8 @@ MODULE_PARM_DESC(page_reporting_order, "Set page reporting order");
+  */
+ EXPORT_SYMBOL_GPL(page_reporting_order);
+ 
+-static unsigned int page_reporting_delay_ms = 2 * MSEC_PER_SEC;
++static unsigned int page_reporting_delay_ms =
++	IS_ENABLED(CONFIG_WASM) ? 200 : (2 * MSEC_PER_SEC);
+ module_param(page_reporting_delay_ms, uint, 0644);
+ MODULE_PARM_DESC(page_reporting_delay_ms,
+ 		 "Set page reporting delay in milliseconds");

@@ -25,15 +25,15 @@ it from each other at every block.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/irq.h      |  62 +++++
- arch/wasm/include/asm/irq_work.h |  15 ++
- arch/wasm/include/asm/irqflags.h |  98 ++++++++
+ arch/wasm/include/asm/irq.h      |  65 ++++
+ arch/wasm/include/asm/irq_work.h |  15 +
+ arch/wasm/include/asm/irqflags.h |  98 ++++++
  arch/wasm/include/asm/time.h     |  25 ++
- arch/wasm/kernel/irq.c           | 396 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/irq.c           | 507 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/irqflags.c      |  10 +
- arch/wasm/kernel/sync.c          |  75 ++++++
- arch/wasm/kernel/time.c          | 127 ++++++++++
- 8 files changed, 808 insertions(+)
+ arch/wasm/kernel/sync.c          |  75 +++++
+ arch/wasm/kernel/time.c          | 130 ++++++++
+ 8 files changed, 925 insertions(+)
  create mode 100644 arch/wasm/include/asm/irq.h
  create mode 100644 arch/wasm/include/asm/irq_work.h
  create mode 100644 arch/wasm/include/asm/irqflags.h
@@ -47,7 +47,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/irq.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,65 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_IRQ_H
@@ -91,7 +91,8 @@ new file mode 100644
 +
 +struct pt_regs;
 +
-+/* Run pending timer/host interrupts if irqs are enabled in @regs' context. */
++/* Run pending timer/host interrupts; returns bitmask of serviced IRQs. */
++u32 wasm_poll_irqs_at(struct pt_regs *regs, u64 now);
 +bool wasm_poll_irqs(struct pt_regs *regs);
 +/* Nanoseconds until the next timer expiry, -1 if none. */
 +long long wasm_timer_timeout(void);
@@ -106,6 +107,8 @@ new file mode 100644
 +void kw_irq_raise(int cpu, u32 bits);
 +/* smp.c: run the IPIs in @bits (in interrupt context). */
 +void kw_handle_ipis(u32 bits);
++/* irq.c: poll pending IPIs without spin-backoff pause (used by wait.c). */
++void kw_cpu_relax_poll(void);
 +#endif
 +#endif
 +
@@ -267,7 +270,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,507 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -287,6 +290,7 @@ new file mode 100644
 +#include <linux/sched.h>
 +#include <linux/atomic.h>
 +#include <linux/export.h>
++#include <linux/moduleparam.h>
 +#include <asm/irq.h>
 +#include <asm/irq_regs.h>
 +#include <asm/kwprof.h>
@@ -405,8 +409,9 @@ new file mode 100644
 +	return now >= expiry ? 0 : expiry - now;
 +}
 +
-+static u32 wasm_pending_irqs(void)
++static u32 wasm_pending_irqs_at(u64 now)
 +{
++	long long expiry;
 +#ifdef CONFIG_SMP
 +	u32 *word = kw_this_irq_word();
 +	u32 pending = READ_ONCE(*word);
@@ -419,23 +424,32 @@ new file mode 100644
 +	if (pending)
 +		WRITE_ONCE(wasm_host_irqs, 0);
 +#endif
-+	if (wasm_timer_timeout() == 0) {
-+		WRITE_ONCE(wasm_timer_expiry, -1);
-+		pending |= 1U << WASM_IRQ_TIMER;
++	expiry = READ_ONCE(wasm_timer_expiry);
++	if (expiry >= 0) {
++		if (!now)
++			now = wasm_cpu_clock_get_monotonic();
++		if ((long long)now >= expiry) {
++			WRITE_ONCE(wasm_timer_expiry, -1);
++			pending |= 1U << WASM_IRQ_TIMER;
++		}
 +	}
 +	return pending;
 +}
 +
-+/* Caller did irqentry_enter*(): we are "in the interrupt" with irqs off. */
-+/* True if anything was pending. */
-+bool wasm_poll_irqs(struct pt_regs *regs)
++/*
++ * Caller did irqentry_enter*(): we are "in the interrupt" with irqs off.
++ * Returns the bitmask of IRQs serviced (0 if none). Reuses @now when non-zero
++ * to avoid a second WASI clock_time_get import.
++ */
++u32 wasm_poll_irqs_at(struct pt_regs *regs, u64 now)
 +{
 +	struct pt_regs *old_regs;
-+	u32 pending = wasm_pending_irqs();
++	u32 pending = wasm_pending_irqs_at(now);
++	u32 taken = pending;
 +	int irq;
 +
 +	if (!pending)
-+		return false;
++		return 0;
 +
 +	irq_enter_rcu();
 +	old_regs = set_irq_regs(regs);
@@ -453,11 +467,29 @@ new file mode 100644
 +			generic_handle_irq(irq);
 +	set_irq_regs(old_regs);
 +	irq_exit_rcu();
-+	return true;
++	return taken;
++}
++
++bool wasm_poll_irqs(struct pt_regs *regs)
++{
++	return wasm_poll_irqs_at(regs, 0) != 0;
 +}
 +
 +/* Let the host event loop breathe at least this often while the guest is busy. */
-+#define KW_YIELD_NS		(20 * NSEC_PER_MSEC)
++static unsigned int kw_yield_ms = 20;
++
++static int __init kw_yield_ms_param(char *arg)
++{
++	unsigned int ms;
++
++	if (!arg || kstrtouint(arg, 10, &ms) || ms > 1000) {
++		pr_warn("kw.yield_ms: ignoring '%s': expected 0..1000\n", arg ?: "");
++		return 0;
++	}
++	kw_yield_ms = ms;
++	return 0;
++}
++early_param("kw.yield_ms", kw_yield_ms_param);
 +
 +#ifdef CONFIG_SMP
 +static DEFINE_PER_CPU(u64, kw_last_yield_ns_pcpu);
@@ -468,7 +500,11 @@ new file mode 100644
 +
 +bool kw_yield_due(u64 now)
 +{
-+	return now - kw_last_yield_ns >= KW_YIELD_NS;
++	unsigned int ms = READ_ONCE(kw_yield_ms);
++
++	if (!ms)
++		return false;
++	return now - kw_last_yield_ns >= (u64)ms * NSEC_PER_MSEC;
 +}
 +
 +u64 kw_yield_now(void)
@@ -504,7 +540,7 @@ new file mode 100644
 +}
 +
 +/* Out of line, so that a call that does not poll does not clear a pt_regs. */
-+static noinline void kw_resched_take_irqs(void)
++static noinline void kw_resched_take_irqs(u64 now)
 +{
 +	struct pt_regs regs = { .kernel = 1, .irqflags = ARCH_IRQ_ENABLED,
 +				.cause = PT_CAUSE_NONE };
@@ -513,7 +549,7 @@ new file mode 100644
 +	/* The handlers expect interrupts off. */
 +	raw_local_irq_disable();
 +	state = irqentry_enter(&regs);
-+	wasm_poll_irqs(&regs);
++	wasm_poll_irqs_at(&regs, now);
 +	irqentry_exit(&regs, state);
 +	raw_local_irq_enable();
 +}
@@ -543,17 +579,17 @@ new file mode 100644
 +	yield = kw_yield_due(now);
 +#ifdef CONFIG_SMP
 +	if (kw_irq_due_at(now))
-+		kw_resched_take_irqs();
++		kw_resched_take_irqs(now);
 +	if (yield && smp_processor_id() == 0) {
 +		now = kw_yield_now();
 +		if (kw_irq_due_at(now))
-+			kw_resched_take_irqs();
++			kw_resched_take_irqs(now);
 +	}
 +#else
 +	if (yield)
 +		now = kw_yield_now();
 +	if (kw_irq_due_at(now))
-+		kw_resched_take_irqs();
++		kw_resched_take_irqs(now);
 +#endif
 +}
 +
@@ -644,7 +680,27 @@ new file mode 100644
 +	kw_irq_flags_set(ARCH_IRQ_ENABLED);
 +}
 +
-+void kw_cpu_relax(void)
++/*
++ * SMP paravirt cpu_relax() backoff: after kw_relax_spins tight calls within
++ * 50 us, yield the host thread briefly via memory.atomic.wait32 on this CPU's
++ * IRQ word (woken immediately by any IPI or host interrupt). Prevents tight
++ * kernel spinloops (osq_lock, mutex/rwsem optimistic spin, bit_spin_lock,
++ * seqlock) from starving a descheduled lock holder on oversubscribed hosts
++ * while keeping uncontended and short spins free of clock/wait overhead.
++ */
++static unsigned int kw_relax_spins = 64;
++static unsigned int kw_relax_pause_us = 10;
++core_param(kw_relax_spins, kw_relax_spins, uint, 0644);
++core_param(kw_relax_pause_us, kw_relax_pause_us, uint, 0644);
++
++struct kw_relax_state {
++	unsigned int spins;
++	unsigned int streak;
++	u64 last_ns;
++};
++static DEFINE_PER_CPU(struct kw_relax_state, kw_relax_state);
++
++void kw_cpu_relax_poll(void)
 +{
 +	unsigned int pending = kw_irq_pending();
 +
@@ -661,6 +717,64 @@ new file mode 100644
 +		 */
 +		kw_handle_ipis(BIT(KW_IPI_STOP));
 +	}
++}
++EXPORT_SYMBOL(kw_cpu_relax_poll);
++
++void kw_cpu_relax(void)
++{
++	struct kw_relax_state *s;
++	unsigned int limit;
++	u64 now, pause_ns;
++	u32 *word, cur;
++
++	kw_cpu_relax_poll();
++
++	limit = READ_ONCE(kw_relax_spins);
++	if (unlikely(!limit || oops_in_progress || num_online_cpus() <= 1))
++		return;
++
++	s = this_cpu_ptr(&kw_relax_state);
++	if (++s->spins < limit)
++		return;
++	s->spins = 0;
++
++	now = wasm_cpu_clock_get_monotonic();
++	if (now - s->last_ns > 50 * NSEC_PER_USEC) {
++		s->streak = 0;
++		s->last_ns = now;
++		return;
++	}
++
++	if (arch_local_save_flags() == ARCH_IRQ_ENABLED &&
++	    wasm_timer_timeout() == 0) {
++		kw_irq_flags_set(ARCH_IRQ_DISABLED);
++		kw_irq_enable_pending();
++		s->last_ns = wasm_cpu_clock_get_monotonic();
++		return;
++	}
++
++	word = kw_this_irq_word();
++	cur = READ_ONCE(*word);
++	if (cur & (BIT(KW_IPI_KICK) | BIT(KW_IPI_STOP)))
++		return;
++	if (cur && arch_local_save_flags() == ARCH_IRQ_ENABLED) {
++		kw_cpu_relax_poll();
++		return;
++	}
++
++	pause_ns = (u64)READ_ONCE(kw_relax_pause_us) * NSEC_PER_USEC;
++	if (pause_ns) {
++		unsigned int shift = min_t(unsigned int, s->streak, 3U);
++
++		pause_ns = min_t(u64, pause_ns << shift, 100 * NSEC_PER_USEC);
++		__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
++						    pause_ns);
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++		if (s->streak < 3)
++			s->streak++;
++	}
++	s->last_ns = wasm_cpu_clock_get_monotonic();
++	kw_cpu_relax_poll();
 +}
 +EXPORT_SYMBOL(kw_cpu_relax);
 +#endif
@@ -763,7 +877,7 @@ diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/time.c
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,130 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/clocksource.h>
@@ -775,6 +889,7 @@ new file mode 100644
 +#include <asm/irq.h>
 +#include <asm/smp.h>
 +#include <asm/time.h>
++#include <asm/vdso.h>
 +#include <asm/wasm.h>
 +
 +#ifdef CONFIG_SMP
@@ -830,6 +945,8 @@ new file mode 100644
 +	struct clock_event_device *ce = dev_id;
 +
 +	ce->event_handler(ce);
++	if (smp_processor_id() == 0)
++		kw_vvar_update_coarse();
 +	kw_smp_tick();
 +	return IRQ_HANDLED;
 +}

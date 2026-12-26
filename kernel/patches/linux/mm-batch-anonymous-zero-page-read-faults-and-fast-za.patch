@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:00:16 +0000
+Subject: [PATCH] mm: batch anonymous zero-page read faults and fast-zap
+ MADV_FREE on arch/wasm
+
+On arch/wasm, add a 64 KiB / 16 KiB batch zero-page fill fast-path in
+do_anonymous_page() for anonymous read faults (e.g. fresh calloc() and
+post-MADV_DONTNEED/MADV_FREE arena scans), cutting read faults by up to
+16x with zero page allocations and zero TLB flushes.
+
+In madvise_free_single_vma(), release >= 16 KiB anonymous MADV_FREE ranges
+directly via zap_vma_range_batched() on arch/wasm, reusing madv_behavior->tlb
+for a single batched TLB flush instead of clearing A/D bits on order-0 pages
+and incurring per-page software A/D fixup faults on reuse.
+---
+ mm/madvise.c | 21 +++++++++++++++++++
+ mm/memory.c  | 59 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+)
+
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -21,6 +21,7 @@
+ #include <linux/mm_inline.h>
+ #include <linux/mmu_context.h>
+ #include <linux/string.h>
++#include <linux/sizes.h>
+ #include <linux/uio.h>
+ #include <linux/ksm.h>
+ #include <linux/fs.h>
+@@ -837,6 +838,26 @@ static int madvise_free_single_vma(struct madvise_behavior *madv_behavior)
+ 	if (!vma_is_anonymous(vma))
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_WASM
++	/*
++	 * On arch/wasm, clearing A/D bits via MADV_FREE flushes the TLB while
++	 * leaving order-0 pages mapped with A=0,D=0, causing per-page software
++	 * A/D fixup faults on reuse instead of contiguous 16K/64K batch fills.
++	 * Release >= 16 KiB anonymous ranges directly via zap_vma_range_batched()
++	 * (allowed by MADV_FREE semantics) to free pages immediately in one
++	 * batched mmu_gather TLB flush with zero redundant hw_mmu calls.
++	 */
++	if (!userfaultfd_armed(vma) && range.end - range.start >= SZ_16K) {
++		struct zap_details details = {
++			.reclaim_pt = true,
++		};
++
++		zap_vma_range_batched(tlb, vma, range.start,
++				      range.end - range.start, &details);
++		return 0;
++	}
++#endif
++
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
+ 				range.start, range.end);
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5962,6 +5962,61 @@ static int kw_try_batch_anon_page(struct vm_fault *vmf)
+ }
+ #endif
+ 
++#ifdef CONFIG_WASM
++/*
++ * Batch read-only zero-page fills on arch/wasm: on anonymous read faults
++ * (e.g. fresh calloc() or post-MADV_DONTNEED/MADV_FREE arena scans),
++ * populate a 64 KiB (16-page) or 16 KiB (4-page) aligned range of pte_none
++ * entries with empty_zero_page in one PTL acquisition. Cuts read faults by
++ * up to 16x with zero page allocations and zero TLB flushes, and upgrades
++ * cleanly via kw_try_batch_anon_page() on first write.
++ */
++static int kw_try_batch_anon_zero_read(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct mm_struct *mm = vma->vm_mm;
++	static const unsigned int orders[] = { 4, 2 };
++	int oi;
++
++	if (unlikely(userfaultfd_armed(vma) || vmf_orig_pte_uffd_wp(vmf)))
++		return 1;
++
++	for (oi = 0; oi < ARRAY_SIZE(orders); oi++) {
++		unsigned int nr = 1U << orders[oi];
++		unsigned long size = (unsigned long)nr << PAGE_SHIFT;
++		unsigned long base = ALIGN_DOWN(vmf->address, size);
++		pte_t entry;
++		unsigned int i;
++
++		if (base < vma->vm_start || base + size > vma->vm_end)
++			continue;
++
++		vmf->pte = pte_offset_map_lock(mm, vmf->pmd, base, &vmf->ptl);
++		if (!vmf->pte)
++			return 1;
++		if (check_stable_address_space(mm) ||
++		    userfaultfd_missing(vma)) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			return 1;
++		}
++		if (!pte_range_none(vmf->pte, nr)) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			continue;
++		}
++
++		entry = pte_mkspecial(pfn_pte(zero_pfn(base),
++					      vma->vm_page_prot));
++		for (i = 0; i < nr; i++)
++			set_pte_at(mm, base + ((unsigned long)i << PAGE_SHIFT),
++				   vmf->pte + i, entry);
++		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		return 0;
++	}
++	return 1;
++}
++#endif
++
+ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -5985,6 +6040,10 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	/* Use the zero-page for reads */
+ 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+ 			!mm_forbids_zeropage(vma->vm_mm)) {
++#ifdef CONFIG_WASM
++		if (!kw_try_batch_anon_zero_read(vmf))
++			return 0;
++#endif
+ 		entry = pte_mkspecial(pfn_pte(zero_pfn(vmf->address),
+ 						vma->vm_page_prot));
+ 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,

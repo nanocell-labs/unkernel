@@ -12,13 +12,13 @@ and vmalloc is VMALLOC_FLAT, so these tables never map kernel memory.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/mmu.h     |  10 +
+ arch/wasm/include/asm/mmu.h     |  11 +
  arch/wasm/include/asm/page.h    |  83 +++++
  arch/wasm/include/asm/pgalloc.h |  42 +++
  arch/wasm/include/asm/pgtable.h | 546 ++++++++++++++++++++++++++++++++
  arch/wasm/include/asm/vmalloc.h |   6 +
  arch/wasm/mm/init.c             |  47 +++
- 6 files changed, 734 insertions(+)
+ 6 files changed, 735 insertions(+)
  create mode 100644 arch/wasm/include/asm/mmu.h
  create mode 100644 arch/wasm/include/asm/page.h
  create mode 100644 arch/wasm/include/asm/pgalloc.h
@@ -30,7 +30,7 @@ diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/mmu.h
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,11 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_MMU_H
@@ -38,6 +38,7 @@ new file mode 100644
 +
 +typedef struct {
 +	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
++	unsigned long vdso;	/* user address of [vdso] ELF, or 0 if kw.vdso=0 */
 +} mm_context_t;
 +
 +#endif /* _ASM_WASM_MMU_H */

@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 04:51:17 +0000
+Subject: [PATCH] mm: batch-prefault contiguous anonymous pages on arch/wasm
+
+Allocate physically contiguous 64 KiB (order 4) or 16 KiB (order 2) aligned blocks via alloc_pages() + split_page() on anonymous write faults, zero them in one memset(), and populate all PTEs eagerly with A=1,D=1. Cuts anonymous demand-zero faults by up to 16x and ensures physically contiguous aligned folios for host CAP_HW_MMU 16K/64K memory-1 slots without THP/khugepaged overhead.
+---
+ mm/memory.c | 418 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 418 insertions(+)
+
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4074,6 +4074,251 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
+  *   held to the old page, as well as updating the rmap.
+  * - In any case, unlock the PTL and drop the reference we took to the old page.
+  */
++#ifdef CONFIG_WASM
++#define KW_WP_BATCH_MAX_PAGES	16
++
++/*
++ * Contiguous COW batch copy for arch/wasm: on private writable non-exec VMAs
++ * (brk/heap, .data, anonymous mappings after fork, and zero-page writes),
++ * copy an entire hw_gran-aligned (16 KiB or 64 KiB) block of read-only COW
++ * (and, for anonymous VMAs, untouched pte_none) pages into a single physically
++ * contiguous order-2/4 allocation split into order-0 pages. Keeps brk and
++ * .data physically contiguous for host CAP_HW_MMU 16K/64K memory-1 slots and
++ * amortizes TLB flushes across the block.
++ */
++static int kw_try_batch_wp_page(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned int orders[2];
++	unsigned int norders = 0, oi;
++
++	if ((vmf->flags & FAULT_FLAG_UNSHARE) || !(vmf->flags & FAULT_FLAG_WRITE))
++		return 1;
++	if (!(vma->vm_flags & VM_WRITE) ||
++	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_EXEC)))
++		return 1;
++	if (unlikely(userfaultfd_armed(vma) || vmf_orig_pte_uffd_wp(vmf)))
++		return 1;
++
++	if (kw_hw_mmu_gran >= SZ_64K) {
++		orders[norders++] = 4;
++		orders[norders++] = 2;
++	} else {
++		orders[norders++] = 2;
++	}
++
++	for (oi = 0; oi < norders; oi++) {
++		unsigned int order = orders[oi];
++		unsigned int nr = 1U << order;
++		unsigned long size = (unsigned long)nr << PAGE_SHIFT;
++		unsigned long base = ALIGN_DOWN(vmf->address, size);
++		unsigned int idx = (vmf->address - base) >> PAGE_SHIFT;
++		pte_t orig_ptes[KW_WP_BATCH_MAX_PAGES];
++		struct page *old_pages[KW_WP_BATCH_MAX_PAGES];
++		struct mmu_notifier_range range;
++		struct page *page;
++		pte_t entry;
++		bool ok = true, need_flush = false;
++		long anon_delta = 0;
++		unsigned int i;
++
++		if (base < vma->vm_start || base + size > vma->vm_end)
++			continue;
++
++		vmf->pte = pte_offset_map_lock(mm, vmf->pmd, base, &vmf->ptl);
++		if (!vmf->pte)
++			return 1;
++
++		if (!pte_same(ptep_get(vmf->pte + idx), vmf->orig_pte)) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			return 1;
++		}
++
++		for (i = 0; i < nr; i++) {
++			unsigned long addr_i =
++				base + ((unsigned long)i << PAGE_SHIFT);
++			pte_t p = ptep_get(vmf->pte + i);
++
++			orig_ptes[i] = p;
++			old_pages[i] = NULL;
++
++			if (pte_none(p)) {
++				if (!vma_is_anonymous(vma)) {
++					ok = false;
++					break;
++				}
++				continue;
++			}
++			if (!pte_present(p) || pte_write(p) ||
++			    pte_uffd(p) || pte_protnone(p)) {
++				ok = false;
++				break;
++			}
++			if (is_zero_pfn(pte_pfn(p)))
++				continue;
++
++			old_pages[i] = vm_normal_page(vma, addr_i, p);
++			if (!old_pages[i] ||
++			    folio_test_hugetlb(page_folio(old_pages[i]))) {
++				ok = false;
++				break;
++			}
++		}
++
++		if (!ok) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			continue;
++		}
++
++		for (i = 0; i < nr; i++) {
++			if (old_pages[i])
++				folio_get(page_folio(old_pages[i]));
++		}
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++
++		page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN |
++				   __GFP_NORETRY, order);
++		if (!page) {
++			for (i = 0; i < nr; i++)
++				if (old_pages[i])
++					folio_put(page_folio(old_pages[i]));
++			continue;
++		}
++
++		split_page(page, order);
++
++		for (i = 0; i < nr; i++) {
++			struct folio *f = page_folio(page + i);
++			unsigned long addr_i =
++				base + ((unsigned long)i << PAGE_SHIFT);
++
++			if (mem_cgroup_charge(f, mm,
++					      GFP_KERNEL | __GFP_NOWARN |
++					      __GFP_NORETRY)) {
++				unsigned int j;
++
++				for (j = 0; j < nr; j++)
++					folio_put(page_folio(page + j));
++				for (j = 0; j < nr; j++)
++					if (old_pages[j])
++						folio_put(page_folio(old_pages[j]));
++				return 1;
++			}
++			folio_throttle_swaprate(f, GFP_KERNEL);
++			if (old_pages[i]) {
++				copy_user_highpage(page + i, old_pages[i],
++						   addr_i, vma);
++				kmsan_copy_page_meta(page + i, old_pages[i]);
++			} else {
++				clear_highpage(page + i);
++			}
++			__folio_mark_uptodate(f);
++		}
++
++		mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
++					base, base + size);
++		mmu_notifier_invalidate_range_start(&range);
++
++		vmf->pte = pte_offset_map_lock(mm, vmf->pmd, base, &vmf->ptl);
++		if (!vmf->pte) {
++			mmu_notifier_invalidate_range_end(&range);
++			for (i = 0; i < nr; i++) {
++				folio_put(page_folio(page + i));
++				if (old_pages[i])
++					folio_put(page_folio(old_pages[i]));
++			}
++			return 1;
++		}
++
++		ok = !check_stable_address_space(mm) &&
++		     !userfaultfd_missing(vma);
++		for (i = 0; ok && i < nr; i++) {
++			if (!pte_same(ptep_get(vmf->pte + i), orig_ptes[i]))
++				ok = false;
++		}
++		if (!ok) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			mmu_notifier_invalidate_range_end(&range);
++			for (i = 0; i < nr; i++) {
++				folio_put(page_folio(page + i));
++				if (old_pages[i])
++					folio_put(page_folio(old_pages[i]));
++			}
++			return 1;
++		}
++
++		for (i = 0; i < nr; i++) {
++			unsigned long addr_i =
++				base + ((unsigned long)i << PAGE_SHIFT);
++
++			if (old_pages[i]) {
++				struct folio *of = page_folio(old_pages[i]);
++
++				if (!folio_test_anon(of)) {
++					dec_mm_counter(mm, mm_counter_file(of));
++					anon_delta++;
++				}
++				flush_cache_page(vma, addr_i,
++						 pte_pfn(orig_ptes[i]));
++				ptep_get_and_clear(mm, addr_i, vmf->pte + i);
++				need_flush = true;
++			} else {
++				if (pte_present(orig_ptes[i])) {
++					ksm_might_unmap_zero_page(mm,
++								  orig_ptes[i]);
++					ptep_get_and_clear(mm, addr_i,
++							   vmf->pte + i);
++					need_flush = true;
++				}
++				anon_delta++;
++			}
++		}
++		if (anon_delta)
++			add_mm_counter(mm, MM_ANONPAGES, anon_delta);
++		if (need_flush)
++			flush_tlb_range(vma, base, base + size);
++
++		for (i = 0; i < nr; i++) {
++			struct folio *nf = page_folio(page + i);
++			unsigned long addr_i =
++				base + ((unsigned long)i << PAGE_SHIFT);
++
++			folio_add_new_anon_rmap(nf, vma, addr_i,
++						RMAP_EXCLUSIVE);
++			folio_add_lru_vma(nf, vma);
++		}
++
++		entry = mk_pte(page, vma->vm_page_prot);
++		entry = pte_sw_mkyoung(entry);
++		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++		set_ptes(mm, base, vmf->pte, entry, nr);
++		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++
++		for (i = 0; i < nr; i++) {
++			if (old_pages[i])
++				folio_remove_rmap_pte(page_folio(old_pages[i]),
++						      old_pages[i], vma);
++		}
++
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		mmu_notifier_invalidate_range_end(&range);
++
++		for (i = 0; i < nr; i++) {
++			if (old_pages[i]) {
++				struct folio *of = page_folio(old_pages[i]);
++
++				folio_put(of);
++				free_swap_cache(of);
++				folio_put(of);
++			}
++		}
++		return 0;
++	}
++	return 1;
++}
++#endif
++
+ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ {
+ 	const bool unshare = vmf->flags & FAULT_FLAG_UNSHARE;
+@@ -4095,6 +4340,15 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	if (unlikely(ret))
+ 		goto out;
+ 
++#ifdef CONFIG_WASM
++	if (!kw_try_batch_wp_page(vmf)) {
++		if (old_folio)
++			folio_put(old_folio);
++		delayacct_wpcopy_end();
++		return 0;
++	}
++#endif
++
+ 	pfn_is_zero = is_zero_pfn(pte_pfn(vmf->orig_pte));
+ 	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero);
+ 	if (!new_folio)
+@@ -5548,6 +5802,166 @@ static void map_anon_folio_pte_pf(struct folio *folio, pte_t *pte,
+  * We return with the lock still held, but pte unmapped and unlocked.
+  * If VM_FAULT_RETRY is returned, the lock may have been released.
+  */
++#ifdef CONFIG_WASM
++/*
++ * Contiguous anonymous batch prefault for arch/wasm: allocates a physically
++ * contiguous 64 KiB (order 4) or 16 KiB (order 2) aligned block, splits it
++ * into independent order-0 pages (avoiding THP/khugepaged overhead and partial
++ * munmap/COW folio-split complexity), zeroes it in one memset(), and installs
++ * all PTEs eagerly with A=1,D=1. Handles both untouched pte_none ranges and
++ * ranges containing read-only zero_pfn mappings (such as brk/heap blocks read
++ * before first write), ensuring physically contiguous aligned folios for host
++ * CAP_HW_MMU 16K/64K memory-1 slots.
++ */
++static bool kw_pte_range_anon_zeroable(pte_t *pte, unsigned int nr,
++				       bool *has_present)
++{
++	bool present = false;
++	unsigned int i;
++
++	for (i = 0; i < nr; i++) {
++		pte_t p = ptep_get(pte + i);
++
++		if (pte_none(p))
++			continue;
++		if (pte_present(p) && !pte_write(p) && !pte_uffd(p) &&
++		    is_zero_pfn(pte_pfn(p))) {
++			present = true;
++			continue;
++		}
++		return false;
++	}
++	*has_present = present;
++	return true;
++}
++
++static int kw_try_batch_anon_page(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct mm_struct *mm = vma->vm_mm;
++	static const unsigned int orders[] = { 4, 2 };
++	int oi;
++
++	if (!(vmf->flags & FAULT_FLAG_WRITE))
++		return 1;
++	if (unlikely(userfaultfd_armed(vma) || vmf_orig_pte_uffd_wp(vmf)))
++		return 1;
++
++	for (oi = 0; oi < ARRAY_SIZE(orders); oi++) {
++		unsigned int order = orders[oi];
++		unsigned int nr = 1U << order;
++		unsigned long size = (unsigned long)nr << PAGE_SHIFT;
++		unsigned long base = ALIGN_DOWN(vmf->address, size);
++		struct mmu_notifier_range range;
++		struct page *page;
++		pte_t *pte, entry;
++		bool ok, pre_present = false, has_present = false;
++		unsigned int i;
++
++		if (base < vma->vm_start || base + size > vma->vm_end)
++			continue;
++
++		pte = pte_offset_map(vmf->pmd, base);
++		if (!pte)
++			return 1;
++		ok = kw_pte_range_anon_zeroable(pte, nr, &pre_present);
++		pte_unmap(pte);
++		if (!ok)
++			continue;
++
++		page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN |
++				   __GFP_NORETRY, order);
++		if (!page)
++			continue;
++
++		split_page(page, order);
++		memset(page_address(page), 0, size);
++
++		for (i = 0; i < nr; i++) {
++			struct folio *f = page_folio(page + i);
++
++			if (mem_cgroup_charge(f, mm,
++					      GFP_KERNEL | __GFP_NOWARN |
++					      __GFP_NORETRY)) {
++				unsigned int j;
++
++				for (j = 0; j < nr; j++)
++					folio_put(page_folio(page + j));
++				return 1;
++			}
++			folio_throttle_swaprate(f, GFP_KERNEL);
++			__folio_mark_uptodate(f);
++		}
++
++		if (pre_present) {
++			mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0,
++						mm, base, base + size);
++			mmu_notifier_invalidate_range_start(&range);
++		}
++
++		vmf->pte = pte_offset_map_lock(mm, vmf->pmd, base, &vmf->ptl);
++		if (!vmf->pte) {
++			if (pre_present)
++				mmu_notifier_invalidate_range_end(&range);
++			for (i = 0; i < nr; i++)
++				folio_put(page_folio(page + i));
++			return 1;
++		}
++		if (pre_present)
++			ok = kw_pte_range_anon_zeroable(vmf->pte, nr,
++							&has_present);
++		else
++			ok = pte_range_none(vmf->pte, nr);
++
++		if (!ok || check_stable_address_space(mm) ||
++		    userfaultfd_missing(vma)) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			if (pre_present)
++				mmu_notifier_invalidate_range_end(&range);
++			for (i = 0; i < nr; i++)
++				folio_put(page_folio(page + i));
++			return 1;
++		}
++
++		if (has_present) {
++			for (i = 0; i < nr; i++) {
++				pte_t p = ptep_get(vmf->pte + i);
++				unsigned long addr_i =
++					base + ((unsigned long)i << PAGE_SHIFT);
++
++				if (pte_present(p)) {
++					ksm_might_unmap_zero_page(mm, p);
++					ptep_get_and_clear(mm, addr_i,
++							   vmf->pte + i);
++				}
++			}
++			flush_tlb_range(vma, base, base + size);
++		}
++
++		for (i = 0; i < nr; i++) {
++			struct folio *f = page_folio(page + i);
++
++			folio_add_new_anon_rmap(f, vma,
++						base + ((unsigned long)i << PAGE_SHIFT),
++						RMAP_EXCLUSIVE);
++			folio_add_lru_vma(f, vma);
++		}
++
++		entry = mk_pte(page, vma->vm_page_prot);
++		entry = pte_sw_mkyoung(entry);
++		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++		set_ptes(mm, base, vmf->pte, entry, nr);
++		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		add_mm_counter(mm, MM_ANONPAGES, nr);
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		if (pre_present)
++			mmu_notifier_invalidate_range_end(&range);
++		return 0;
++	}
++	return 1;
++}
++#endif
++
+ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -5602,6 +6016,10 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (ret)
+ 		return ret;
++#ifdef CONFIG_WASM
++	if (!kw_try_batch_anon_page(vmf))
++		return 0;
++#endif
+ 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+ 	folio = alloc_anon_folio(vmf);
+ 	if (IS_ERR(folio))

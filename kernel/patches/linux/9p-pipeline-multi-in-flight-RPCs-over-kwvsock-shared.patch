@@ -1,0 +1,791 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 16:06:27 +0000
+Subject: [PATCH] 9p: pipeline multi-in-flight RPCs over kwvsock shared-memory
+ io_ring
+
+Enable multi-in-flight 9P RPC pipelining over kwvsock's shared-memory
+io_ring without new Wasm imports:
+- net/vmw_vsock/kwvsock.c: add refcounted kwvsock_tx_batch_begin()/end()
+  corking so multiple linear TX packets stage into tx_queue and submit
+  into ring 2 in a single kw_io_ring_kick(), and upgrade
+  kwvsock_drain_rx_inline() to reap up to 16 completions in one
+  kwvsock_rx_drain_ring() batch when ring_active is enabled.
+- net/9p/trans_fd.c: drain up to 16 queued unsent 9P requests per
+  p9_write_work() inside a kwvsock TX batch and reap up to 16 reply
+  packets per p9_read_work() with strict p9_tag_lookup() tag matching.
+- net/9p/client.c: pipeline multi-chunk non-zc p9_client_read() up to 4
+  concurrent in-flight P9_TREAD tags per batch, reaping completions in
+  strict offset order with full EOF/error/signal cleanup and zero tag
+  leaks.
+---
+ include/net/af_vsock.h  |   8 ++
+ net/9p/client.c         | 249 +++++++++++++++++++++++++++-----
+ net/9p/trans_fd.c       | 309 +++++++++++++++++++++-------------------
+ net/vmw_vsock/kwvsock.c |  61 ++++++++
+ 4 files changed, 443 insertions(+), 184 deletions(-)
+
+diff --git a/include/net/af_vsock.h b/include/net/af_vsock.h
+--- a/include/net/af_vsock.h
++++ b/include/net/af_vsock.h
+@@ -333,6 +333,14 @@ static inline bool vsock_net_check_mode(struct net *ns0, struct net *ns1)
+ }
+ #ifdef CONFIG_KWVSOCK
+ void kwvsock_drain_rx_inline(int max_pkts);
++bool kwvsock_tx_batch_begin(void);
++void kwvsock_tx_batch_end(bool active);
++bool kwvsock_tx_batch_active(void);
++#else
++static inline void kwvsock_drain_rx_inline(int max_pkts) { }
++static inline bool kwvsock_tx_batch_begin(void) { return false; }
++static inline void kwvsock_tx_batch_end(bool active) { }
++static inline bool kwvsock_tx_batch_active(void) { return false; }
+ #endif
+ 
+ #endif /* __AF_VSOCK_H__ */
+diff --git a/net/9p/client.c b/net/9p/client.c
+--- a/net/9p/client.c
++++ b/net/9p/client.c
+@@ -24,6 +24,7 @@
+ #include <linux/fs_context.h>
+ #include <net/9p/client.h>
+ #include <net/9p/transport.h>
++#include <net/af_vsock.h>
+ #include "protocol.h"
+ 
+ #define CREATE_TRACE_POINTS
+@@ -553,46 +554,12 @@ static struct p9_req_t *p9_client_prepare_req(struct p9_client *c,
+  */
+ 
+ static struct p9_req_t *
+-p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...)
++p9_client_wait_req(struct p9_client *c, struct p9_req_t *req, int8_t type,
++		   int sigpending)
+ {
+-	va_list ap;
+-	int sigpending, err;
+ 	unsigned long flags;
+-	struct p9_req_t *req;
+-	/* Passing zero for tsize/rsize to p9_client_prepare_req() tells it to
+-	 * auto determine an appropriate (small) request/response size
+-	 * according to actual message data being sent. Currently RDMA
+-	 * transport is excluded from this response message size optimization,
+-	 * as it would not cope with it, due to its pooled response buffers
+-	 * (using an optimized request size for RDMA as well though).
+-	 */
+-	const uint tsize = 0;
+-	const uint rsize = c->trans_mod->pooled_rbuffers ? c->msize : 0;
+-
+-	va_start(ap, fmt);
+-	req = p9_client_prepare_req(c, type, tsize, rsize, fmt, ap);
+-	va_end(ap);
+-	if (IS_ERR(req))
+-		return req;
+-
+-	req->tc.zc = false;
+-	req->rc.zc = false;
+-
+-	if (signal_pending(current)) {
+-		sigpending = 1;
+-		clear_thread_flag(TIF_SIGPENDING);
+-	} else {
+-		sigpending = 0;
+-	}
++	int err;
+ 
+-	err = c->trans_mod->request(c, req);
+-	if (err < 0) {
+-		/* write won't happen */
+-		p9_req_put(c, req);
+-		if (err != -ERESTARTSYS && err != -EFAULT)
+-			c->status = Disconnected;
+-		goto recalc_sigpending;
+-	}
+ again:
+ 	/* Wait for the response */
+ 	err = io_wait_event_killable(req->wq,
+@@ -646,6 +613,85 @@ p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...)
+ 	return ERR_PTR(safe_errno(err));
+ }
+ 
++static struct p9_req_t *
++p9_client_submit_async(struct p9_client *c, int8_t type, const char *fmt, ...)
++{
++	const uint tsize = 0;
++	const uint rsize = c->trans_mod->pooled_rbuffers ? c->msize : 0;
++	struct p9_req_t *req;
++	va_list ap;
++	int err;
++
++	va_start(ap, fmt);
++	req = p9_client_prepare_req(c, type, tsize, rsize, fmt, ap);
++	va_end(ap);
++	if (IS_ERR(req))
++		return req;
++
++	req->tc.zc = false;
++	req->rc.zc = false;
++
++	err = c->trans_mod->request(c, req);
++	if (err < 0) {
++		p9_req_put(c, req);
++		p9_req_put(c, req);
++		if (err != -ERESTARTSYS && err != -EFAULT)
++			c->status = Disconnected;
++		return ERR_PTR(safe_errno(err));
++	}
++	return req;
++}
++
++static struct p9_req_t *
++p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...)
++{
++	va_list ap;
++	int sigpending, err;
++	unsigned long flags;
++	struct p9_req_t *req;
++	/* Passing zero for tsize/rsize to p9_client_prepare_req() tells it to
++	 * auto determine an appropriate (small) request/response size
++	 * according to actual message data being sent. Currently RDMA
++	 * transport is excluded from this response message size optimization,
++	 * as it would not cope with it, due to its pooled response buffers
++	 * (using an optimized request size for RDMA as well though).
++	 */
++	const uint tsize = 0;
++	const uint rsize = c->trans_mod->pooled_rbuffers ? c->msize : 0;
++
++	va_start(ap, fmt);
++	req = p9_client_prepare_req(c, type, tsize, rsize, fmt, ap);
++	va_end(ap);
++	if (IS_ERR(req))
++		return req;
++
++	req->tc.zc = false;
++	req->rc.zc = false;
++
++	if (signal_pending(current)) {
++		sigpending = 1;
++		clear_thread_flag(TIF_SIGPENDING);
++	} else {
++		sigpending = 0;
++	}
++
++	err = c->trans_mod->request(c, req);
++	if (err < 0) {
++		/* write won't happen */
++		p9_req_put(c, req);
++		if (err != -ERESTARTSYS && err != -EFAULT)
++			c->status = Disconnected;
++		if (sigpending) {
++			spin_lock_irqsave(&current->sighand->siglock, flags);
++			recalc_sigpending();
++			spin_unlock_irqrestore(&current->sighand->siglock, flags);
++		}
++		p9_req_put(c, req);
++		return ERR_PTR(safe_errno(err));
++	}
++	return p9_client_wait_req(c, req, type, sigpending);
++}
++
+ /**
+  * p9_client_zc_rpc - issue a request and wait for a response
+  * @c: client session
+@@ -1510,11 +1556,140 @@ int p9_client_unlinkat(struct p9_fid *dfid, const char *name, int flags)
+ }
+ EXPORT_SYMBOL(p9_client_unlinkat);
+ 
++#define P9_READ_PIPE_DEPTH	4
++
++static int
++p9_client_read_pipelined(struct p9_fid *fid, u64 offset, struct iov_iter *to,
++			 u32 max_rsize, int *err)
++{
++	struct p9_client *clnt = fid->clnt;
++	struct p9_req_t *reqs[P9_READ_PIPE_DEPTH];
++	u32 req_sizes[P9_READ_PIPE_DEPTH];
++	int total = 0;
++
++	while (iov_iter_count(to) > max_rsize) {
++		size_t rem = iov_iter_count(to);
++		u64 cur_off = offset;
++		int n = 0, i;
++		bool tx_batch, stop = false;
++		int sigpending = 0;
++
++		if (signal_pending(current)) {
++			sigpending = 1;
++			clear_thread_flag(TIF_SIGPENDING);
++		}
++
++		tx_batch = kwvsock_tx_batch_begin();
++		while (n < P9_READ_PIPE_DEPTH && rem > 0) {
++			u32 rsize = (u32)min_t(size_t, rem, max_rsize);
++			struct p9_req_t *req;
++
++			req = p9_client_submit_async(clnt, P9_TREAD, "dqd",
++						     fid->fid, cur_off, rsize);
++			if (IS_ERR(req)) {
++				if (!n) {
++					kwvsock_tx_batch_end(tx_batch);
++					*err = PTR_ERR(req);
++					if (sigpending) {
++						unsigned long flags;
++						spin_lock_irqsave(&current->sighand->siglock, flags);
++						recalc_sigpending();
++						spin_unlock_irqrestore(&current->sighand->siglock, flags);
++					}
++					return total;
++				}
++				break;
++			}
++			reqs[n] = req;
++			req_sizes[n] = rsize;
++			cur_off += rsize;
++			rem -= rsize;
++			n++;
++		}
++		kwvsock_tx_batch_end(tx_batch);
++		kwvsock_drain_rx_inline(16);
++
++		/* Reap all in-flight replies in strict offset order; never leak a tag. */
++		for (i = 0; i < n; i++) {
++			struct p9_req_t *req;
++			u32 received = 0;
++			char *dataptr = NULL;
++			int rerr;
++
++			req = p9_client_wait_req(clnt, reqs[i], P9_TREAD,
++						 (i == n - 1) ? sigpending : 0);
++			if (IS_ERR(req)) {
++				if (!stop) {
++					*err = PTR_ERR(req);
++					stop = true;
++				}
++				continue;
++			}
++			if (stop) {
++				p9_req_put(clnt, req);
++				continue;
++			}
++			rerr = p9pdu_readf(&req->rc, clnt->proto_version,
++					   "D", &received, &dataptr);
++			if (rerr) {
++				trace_9p_protocol_dump(clnt, &req->rc);
++				*err = rerr;
++				stop = true;
++				p9_req_put(clnt, req);
++				continue;
++			}
++			if (req_sizes[i] < received) {
++				pr_err("bogus RREAD count (%u > %u)\n",
++				       received, req_sizes[i]);
++				*err = -EIO;
++				stop = true;
++				p9_req_put(clnt, req);
++				continue;
++			}
++			if (received) {
++				int copied = copy_to_iter(dataptr, received, to);
++
++				offset += copied;
++				total += copied;
++				if (copied != received) {
++					*err = -EFAULT;
++					stop = true;
++				}
++			}
++			if (received < req_sizes[i])
++				stop = true;
++			p9_req_put(clnt, req);
++		}
++		if (stop || *err)
++			return total;
++	}
++
++	while (iov_iter_count(to)) {
++		int count = p9_client_read_once(fid, offset, to, err);
++
++		if (!count || *err)
++			break;
++		offset += count;
++		total += count;
++	}
++	return total;
++}
++
+ int
+ p9_client_read(struct p9_fid *fid, u64 offset, struct iov_iter *to, int *err)
+ {
++	struct p9_client *clnt = fid->clnt;
++	u32 rsize;
+ 	int total = 0;
++
+ 	*err = 0;
++	rsize = fid->iounit;
++	if (!rsize || rsize > clnt->msize - P9_IOHDRSZ)
++		rsize = clnt->msize - P9_IOHDRSZ;
++
++	if (!clnt->trans_mod->zc_request && rsize > 0 &&
++	    iov_iter_count(to) > rsize)
++		return p9_client_read_pipelined(fid, offset, to, rsize, err);
+ 
+ 	while (iov_iter_count(to)) {
+ 		int count;
+diff --git a/net/9p/trans_fd.c b/net/9p/trans_fd.c
+--- a/net/9p/trans_fd.c
++++ b/net/9p/trans_fd.c
+@@ -28,6 +28,7 @@
+ #include <net/9p/9p.h>
+ #include <net/9p/client.h>
+ #include <net/9p/transport.h>
++#include <net/af_vsock.h>
+ #if IS_ENABLED(CONFIG_NET_9P_VSOCK)
+ #include <uapi/linux/vm_sockets.h>
+ #endif
+@@ -258,115 +259,125 @@ static void p9_read_work(struct work_struct *work)
+ 	if (READ_ONCE(m->err) < 0)
+ 		return;
+ 
+-	p9_debug(P9_DEBUG_TRANS, "start mux %p pos %zd\n", m, m->rc.offset);
++	/* Reap a batch of queued host replies before draining the stream. */
++	kwvsock_drain_rx_inline(16);
+ 
+-	if (!m->rc.sdata) {
+-		m->rc.sdata = m->tmp_buf;
+-		m->rc.offset = 0;
+-		m->rc.capacity = P9_HDRSZ; /* start by reading header */
+-	}
++	for (int reaped = 0; reaped < 16; reaped++) {
++		p9_debug(P9_DEBUG_TRANS, "start mux %p pos %zd\n", m, m->rc.offset);
+ 
+-	clear_bit(Rpending, &m->wsched);
+-	p9_debug(P9_DEBUG_TRANS, "read mux %p pos %zd size: %zd = %zd\n",
+-		 m, m->rc.offset, m->rc.capacity,
+-		 m->rc.capacity - m->rc.offset);
+-	err = p9_fd_read(m->client, m->rc.sdata + m->rc.offset,
+-			 m->rc.capacity - m->rc.offset);
+-	p9_debug(P9_DEBUG_TRANS, "mux %p got %d bytes\n", m, err);
+-	if (err == -EAGAIN)
+-		goto end_clear;
++		if (!m->rc.sdata) {
++			m->rc.sdata = m->tmp_buf;
++			m->rc.offset = 0;
++			m->rc.capacity = P9_HDRSZ; /* start by reading header */
++		}
+ 
+-	if (err <= 0)
+-		goto error;
++		clear_bit(Rpending, &m->wsched);
++		p9_debug(P9_DEBUG_TRANS, "read mux %p pos %zd size: %zd = %zd\n",
++			 m, m->rc.offset, m->rc.capacity,
++			 m->rc.capacity - m->rc.offset);
++		err = p9_fd_read(m->client, m->rc.sdata + m->rc.offset,
++				 m->rc.capacity - m->rc.offset);
++		p9_debug(P9_DEBUG_TRANS, "mux %p got %d bytes\n", m, err);
++		if (err == -EAGAIN)
++			goto end_clear;
+ 
+-	m->rc.offset += err;
++		if (err <= 0)
++			goto error;
+ 
+-	/* header read in */
+-	if ((!m->rreq) && (m->rc.offset == m->rc.capacity)) {
+-		p9_debug(P9_DEBUG_TRANS, "got new header\n");
++		m->rc.offset += err;
+ 
+-		/* Header size */
+-		m->rc.size = P9_HDRSZ;
+-		err = p9_parse_header(&m->rc, &m->rc.size, NULL, NULL, 0);
+-		if (err) {
+-			p9_debug(P9_DEBUG_ERROR,
+-				 "error parsing header: %d\n", err);
+-			goto error;
+-		}
++		/* header read in */
++		if ((!m->rreq) && (m->rc.offset == m->rc.capacity)) {
++			p9_debug(P9_DEBUG_TRANS, "got new header\n");
+ 
+-		p9_debug(P9_DEBUG_TRANS,
+-			 "mux %p pkt: size: %d bytes tag: %d\n",
+-			 m, m->rc.size, m->rc.tag);
++			/* Header size */
++			m->rc.size = P9_HDRSZ;
++			err = p9_parse_header(&m->rc, &m->rc.size, NULL, NULL, 0);
++			if (err) {
++				p9_debug(P9_DEBUG_ERROR,
++					 "error parsing header: %d\n", err);
++				goto error;
++			}
+ 
+-		m->rreq = p9_tag_lookup(m->client, m->rc.tag);
+-		if (!m->rreq || (m->rreq->status != REQ_STATUS_SENT)) {
+-			p9_debug(P9_DEBUG_ERROR, "Unexpected packet tag %d\n",
+-				 m->rc.tag);
+-			err = -EIO;
+-			goto error;
+-		}
++			p9_debug(P9_DEBUG_TRANS,
++				 "mux %p pkt: size: %d bytes tag: %d\n",
++				 m, m->rc.size, m->rc.tag);
++
++			m->rreq = p9_tag_lookup(m->client, m->rc.tag);
++			if (!m->rreq || (m->rreq->status != REQ_STATUS_SENT)) {
++				p9_debug(P9_DEBUG_ERROR, "Unexpected packet tag %d\n",
++					 m->rc.tag);
++				err = -EIO;
++				goto error;
++			}
+ 
+-		if (m->rc.size > m->rreq->rc.capacity) {
+-			p9_debug(P9_DEBUG_ERROR,
+-				 "requested packet size too big: %d for tag %d with capacity %zd\n",
+-				 m->rc.size, m->rc.tag, m->rreq->rc.capacity);
+-			err = -EIO;
+-			goto error;
++			if (m->rc.size > m->rreq->rc.capacity) {
++				p9_debug(P9_DEBUG_ERROR,
++					 "requested packet size too big: %d for tag %d with capacity %zd\n",
++					 m->rc.size, m->rc.tag, m->rreq->rc.capacity);
++				err = -EIO;
++				goto error;
++			}
++
++			if (!m->rreq->rc.sdata) {
++				p9_debug(P9_DEBUG_ERROR,
++					 "No recv fcall for tag %d (req %p), disconnecting!\n",
++					 m->rc.tag, m->rreq);
++				p9_req_put(m->client, m->rreq);
++				m->rreq = NULL;
++				err = -EIO;
++				goto error;
++			}
++			m->rc.sdata = m->rreq->rc.sdata;
++			memcpy(m->rc.sdata, m->tmp_buf, m->rc.capacity);
++			m->rc.capacity = m->rc.size;
++
++			/* Read available payload immediately in the same pass. */
++			if (m->rc.offset < m->rc.capacity) {
++				err = p9_fd_read(m->client, m->rc.sdata + m->rc.offset,
++						 m->rc.capacity - m->rc.offset);
++				if (err == -EAGAIN)
++					goto end_clear;
++				if (err <= 0)
++					goto error;
++				m->rc.offset += err;
++			}
+ 		}
+ 
+-		if (!m->rreq->rc.sdata) {
+-			p9_debug(P9_DEBUG_ERROR,
+-				 "No recv fcall for tag %d (req %p), disconnecting!\n",
+-				 m->rc.tag, m->rreq);
++		/* packet is read in
++		 * not an else because some packets (like clunk) have no payload
++		 */
++		if ((m->rreq) && (m->rc.offset == m->rc.capacity)) {
++			p9_debug(P9_DEBUG_TRANS, "got new packet\n");
++			m->rreq->rc.size = m->rc.offset;
++			spin_lock(&m->req_lock);
++			if (m->rreq->status == REQ_STATUS_SENT) {
++				list_del(&m->rreq->req_list);
++				p9_client_cb(m->client, m->rreq, REQ_STATUS_RCVD);
++			} else if (m->rreq->status == REQ_STATUS_FLSHD) {
++				/* Ignore replies associated with a cancelled request. */
++				p9_debug(P9_DEBUG_TRANS,
++					 "Ignore replies associated with a cancelled request\n");
++			} else {
++				spin_unlock(&m->req_lock);
++				p9_debug(P9_DEBUG_ERROR,
++					 "Request tag %d errored out while we were reading the reply\n",
++					 m->rc.tag);
++				err = -EIO;
++				goto error;
++			}
++			spin_unlock(&m->req_lock);
++			m->rc.sdata = NULL;
++			m->rc.offset = 0;
++			m->rc.capacity = 0;
+ 			p9_req_put(m->client, m->rreq);
+ 			m->rreq = NULL;
+-			err = -EIO;
+-			goto error;
+-		}
+-		m->rc.sdata = m->rreq->rc.sdata;
+-		memcpy(m->rc.sdata, m->tmp_buf, m->rc.capacity);
+-		m->rc.capacity = m->rc.size;
+-
+-		/* Read available payload immediately in the same pass. */
+-		if (m->rc.offset < m->rc.capacity) {
+-			err = p9_fd_read(m->client, m->rc.sdata + m->rc.offset,
+-					 m->rc.capacity - m->rc.offset);
+-			if (err == -EAGAIN)
+-				goto end_clear;
+-			if (err <= 0)
+-				goto error;
+-			m->rc.offset += err;
+-		}
+-	}
+-
+-	/* packet is read in
+-	 * not an else because some packets (like clunk) have no payload
+-	 */
+-	if ((m->rreq) && (m->rc.offset == m->rc.capacity)) {
+-		p9_debug(P9_DEBUG_TRANS, "got new packet\n");
+-		m->rreq->rc.size = m->rc.offset;
+-		spin_lock(&m->req_lock);
+-		if (m->rreq->status == REQ_STATUS_SENT) {
+-			list_del(&m->rreq->req_list);
+-			p9_client_cb(m->client, m->rreq, REQ_STATUS_RCVD);
+-		} else if (m->rreq->status == REQ_STATUS_FLSHD) {
+-			/* Ignore replies associated with a cancelled request. */
+-			p9_debug(P9_DEBUG_TRANS,
+-				 "Ignore replies associated with a cancelled request\n");
++			if (list_empty(&m->req_list))
++				break;
+ 		} else {
+-			spin_unlock(&m->req_lock);
+-			p9_debug(P9_DEBUG_ERROR,
+-				 "Request tag %d errored out while we were reading the reply\n",
+-				 m->rc.tag);
+-			err = -EIO;
+-			goto error;
++			/* Partial frame in progress; wait for more bytes. */
++			break;
+ 		}
+-		spin_unlock(&m->req_lock);
+-		m->rc.sdata = NULL;
+-		m->rc.offset = 0;
+-		m->rc.capacity = 0;
+-		p9_req_put(m->client, m->rreq);
+-		m->rreq = NULL;
+ 	}
+ 
+ end_clear:
+@@ -438,52 +449,61 @@ static void p9_write_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
+-	if (!m->wsize) {
+-		spin_lock(&m->req_lock);
+-		if (list_empty(&m->unsent_req_list)) {
+-			clear_bit(Wworksched, &m->wsched);
+-			spin_unlock(&m->req_lock);
+-			return;
++	{
++		bool tx_batch = kwvsock_tx_batch_begin();
++		int sent;
++
++		for (sent = 0; sent < 16; sent++) {
++			if (!m->wsize) {
++				spin_lock(&m->req_lock);
++				if (list_empty(&m->unsent_req_list)) {
++					spin_unlock(&m->req_lock);
++					break;
++				}
++
++				req = list_entry(m->unsent_req_list.next, struct p9_req_t,
++						 req_list);
++				WRITE_ONCE(req->status, REQ_STATUS_SENT);
++				p9_debug(P9_DEBUG_TRANS, "move req %p\n", req);
++				list_move_tail(&req->req_list, &m->req_list);
++
++				m->wbuf = req->tc.sdata;
++				m->wsize = req->tc.size;
++				m->wpos = 0;
++				p9_req_get(req);
++				m->wreq = req;
++				spin_unlock(&m->req_lock);
++			}
++
++			p9_debug(P9_DEBUG_TRANS, "mux %p pos %d size %d\n",
++				 m, m->wpos, m->wsize);
++			clear_bit(Wpending, &m->wsched);
++			err = p9_fd_write(m->client, m->wbuf + m->wpos,
++					  m->wsize - m->wpos);
++			p9_debug(P9_DEBUG_TRANS, "mux %p sent %d bytes\n", m, err);
++			if (err == -EAGAIN)
++				break;
++			if (err < 0) {
++				kwvsock_tx_batch_end(tx_batch);
++				goto error;
++			} else if (err == 0) {
++				err = -EREMOTEIO;
++				kwvsock_tx_batch_end(tx_batch);
++				goto error;
++			}
++
++			m->wpos += err;
++			if (m->wpos == m->wsize) {
++				m->wpos = m->wsize = 0;
++				p9_req_put(m->client, m->wreq);
++				m->wreq = NULL;
++			} else {
++				break;
++			}
+ 		}
+-
+-		req = list_entry(m->unsent_req_list.next, struct p9_req_t,
+-			       req_list);
+-		WRITE_ONCE(req->status, REQ_STATUS_SENT);
+-		p9_debug(P9_DEBUG_TRANS, "move req %p\n", req);
+-		list_move_tail(&req->req_list, &m->req_list);
+-
+-		m->wbuf = req->tc.sdata;
+-		m->wsize = req->tc.size;
+-		m->wpos = 0;
+-		p9_req_get(req);
+-		m->wreq = req;
+-		spin_unlock(&m->req_lock);
++		kwvsock_tx_batch_end(tx_batch);
+ 	}
+ 
+-	p9_debug(P9_DEBUG_TRANS, "mux %p pos %d size %d\n",
+-		 m, m->wpos, m->wsize);
+-	clear_bit(Wpending, &m->wsched);
+-	err = p9_fd_write(m->client, m->wbuf + m->wpos, m->wsize - m->wpos);
+-	p9_debug(P9_DEBUG_TRANS, "mux %p sent %d bytes\n", m, err);
+-	if (err == -EAGAIN)
+-		goto end_clear;
+-
+-
+-	if (err < 0)
+-		goto error;
+-	else if (err == 0) {
+-		err = -EREMOTEIO;
+-		goto error;
+-	}
+-
+-	m->wpos += err;
+-	if (m->wpos == m->wsize) {
+-		m->wpos = m->wsize = 0;
+-		p9_req_put(m->client, m->wreq);
+-		m->wreq = NULL;
+-	}
+-
+-end_clear:
+ 	clear_bit(Wworksched, &m->wsched);
+ 
+ 	if (m->wsize || !list_empty(&m->unsent_req_list)) {
+@@ -674,18 +694,13 @@ static int p9_fd_request(struct p9_client *client, struct p9_req_t *req)
+ 	if (READ_ONCE(m->err) >= 0 && !test_and_set_bit(Wworksched, &m->wsched))
+ 		p9_write_work(&m->wq);
+ 
+-	if (READ_ONCE(req->status) == REQ_STATUS_SENT &&
++	if (!kwvsock_tx_batch_active() &&
++	    READ_ONCE(req->status) == REQ_STATUS_SENT &&
+ 	    READ_ONCE(m->err) >= 0) {
+-		int tries;
+-
+-		for (tries = 0; tries < 4 &&
+-		     READ_ONCE(req->status) == REQ_STATUS_SENT; tries++) {
+-			if (!(p9_fd_poll(m->client, NULL, NULL) & EPOLLIN))
+-				break;
+-			if (test_and_set_bit(Rworksched, &m->wsched))
+-				break;
++		kwvsock_drain_rx_inline(16);
++		if ((p9_fd_poll(m->client, NULL, NULL) & EPOLLIN) &&
++		    !test_and_set_bit(Rworksched, &m->wsched))
+ 			p9_read_work(&m->rq);
+-		}
+ 	}
+ 
+ 	if (READ_ONCE(req->status) < REQ_STATUS_RCVD)
+diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
+--- a/net/vmw_vsock/kwvsock.c
++++ b/net/vmw_vsock/kwvsock.c
+@@ -134,6 +134,7 @@ struct kwvsock {
+ 	bool ring_active;
+ 	bool ring_irq_bound;
+ 	bool host_adv_ring;
++	atomic_t tx_batch_depth;
+ };
+ 
+ /* Bit 0 of sqe->user_data tags TX (1) vs RX (0) on shared ring 2. */
+@@ -372,12 +373,63 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
+ 		return len;
+ 	}
+ #endif
++	if (READ_ONCE(kwvsock.ring_active) &&
++	    atomic_read(&kwvsock.tx_batch_depth) > 0 &&
++	    kwvsock_skb_ring_tx_eligible(skb)) {
++		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
++		if (skb_queue_len(&kwvsock.tx_queue) >= KWVSOCK_BATCH)
++			kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++		return len;
++	}
+ 	if (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))
+ 		return len;
+ 	virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
+ 	return len;
+ }
+ 
++bool kwvsock_tx_batch_begin(void)
++{
++	if (!READ_ONCE(kwvsock.ring_active))
++		return false;
++	atomic_inc(&kwvsock.tx_batch_depth);
++	return true;
++}
++EXPORT_SYMBOL_GPL(kwvsock_tx_batch_begin);
++
++bool kwvsock_tx_batch_active(void)
++{
++	return READ_ONCE(kwvsock.ring_active) &&
++	       atomic_read(&kwvsock.tx_batch_depth) > 0;
++}
++EXPORT_SYMBOL_GPL(kwvsock_tx_batch_active);
++
++void kwvsock_tx_batch_end(bool active)
++{
++	int n;
++
++	if (!active)
++		return;
++	if (!atomic_dec_and_test(&kwvsock.tx_batch_depth))
++		return;
++	if (skb_queue_empty_lockless(&kwvsock.tx_queue))
++		return;
++#ifdef CONFIG_SMP
++	if (raw_smp_processor_id() != KWVSOCK_CPU && !kw_smp_irq_routing_enabled()) {
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++		return;
++	}
++#endif
++	if (in_interrupt() || !READ_ONCE(kwvsock.ring_active)) {
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++		return;
++	}
++	n = kwvsock_tx_work_ring();
++	if (n < 0 || n == KWVSOCK_BATCH ||
++	    !skb_queue_empty_lockless(&kwvsock.tx_queue))
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++}
++EXPORT_SYMBOL_GPL(kwvsock_tx_batch_end);
++
+ static int kwvsock_cancel_pkt(struct vsock_sock *vsk)
+ {
+ 	virtio_transport_purge_skbs(vsk, &kwvsock.tx_queue);
+@@ -665,6 +717,14 @@ void kwvsock_drain_rx_inline(int max_pkts)
+ 		return;
+ 	if (!mutex_trylock(&kwvsock.rx_lock))
+ 		return;
++	if (READ_ONCE(kwvsock.ring_active)) {
++		int got = kwvsock_rx_drain_ring(max_pkts);
++
++		if (got >= 0) {
++			mutex_unlock(&kwvsock.rx_lock);
++			return;
++		}
++	}
+ 	for (n = 0; n < max_pkts; n++) {
+ 		int rc;
+ 
+@@ -778,6 +838,7 @@ static int __init kwvsock_init(void)
+ 	if (err > 0 && (err & KWVSOCK_F_IO_RING))
+ 		kwvsock.host_adv_ring = true;
+ 
++	atomic_set(&kwvsock.tx_batch_depth, 0);
+ 	spin_lock_init(&kwvsock.tx_bounce_lock);
+ 	mutex_init(&kwvsock.rx_lock);
+ 	mutex_init(&kwvsock.ring_lock);

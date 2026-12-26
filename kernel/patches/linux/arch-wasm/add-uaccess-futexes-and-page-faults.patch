@@ -15,10 +15,10 @@ build has them.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/futex.h   |  70 ++++++
- arch/wasm/include/asm/uaccess.h | 108 ++++++++++
- arch/wasm/mm/fault.c            | 367 ++++++++++++++++++++++++++++++++
- 3 files changed, 545 insertions(+)
+ arch/wasm/include/asm/futex.h   |  70 ++++
+ arch/wasm/include/asm/uaccess.h | 108 ++++++
+ arch/wasm/mm/fault.c            | 642 ++++++++++++++++++++++++++++++++
+ 3 files changed, 820 insertions(+)
  create mode 100644 arch/wasm/include/asm/futex.h
  create mode 100644 arch/wasm/include/asm/uaccess.h
  create mode 100644 arch/wasm/mm/fault.c
@@ -215,7 +215,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/fault.c
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,642 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Page faults and user memory access.
@@ -226,18 +226,25 @@ new file mode 100644
 + * pages in as a hardware page-table walker + fault handler would.
 + */
 +
++#include <linux/atomic.h>
++#include <linux/fault-inject-usercopy.h>
++#include <linux/kasan-checks.h>
 +#include <linux/mm.h>
 +#include <linux/mman.h>
++#include <linux/percpu.h>
 +#include <linux/perf_event.h>
 +#include <linux/ratelimit.h>
 +#include <linux/sched/signal.h>
++#include <linux/thread_info.h>
 +#include <linux/uaccess.h>
 +#include <linux/hugetlb.h>
++#include <linux/unaligned.h>
 +#include <asm/entry.h>
 +#include <asm/kw_emu.h>
 +#include <asm/kwcpu.h>
 +#include <asm/pgtable.h>
 +#include <asm/tlbflush.h>
++#include <asm/word-at-a-time.h>
 +
 +/*
 + * Find the PTE for @addr in @mm, or NULL if no page table covers it. Runs
@@ -298,8 +305,8 @@ new file mode 100644
 + * What a hardware walker with Svadu would do: the mapping allows the access
 + * but A (or D for a store) is clear. Returns true if fixed.
 + */
-+static bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
-+			unsigned int access)
++bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
++		 unsigned int access)
 +{
 +	pte_t *ptep = kw_walk(mm, addr);
 +	unsigned long v, need;
@@ -316,8 +323,7 @@ new file mode 100644
 +	need = _PAGE_ACCESSED | (access == KW_ACCESS_WRITE ? _PAGE_DIRTY : 0);
 +	if ((v & need) != need && !kw_set_ad(ptep, v, need))
 +		return false;	/* changed under us: the full fault path decides */
-+	kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
-+			   (addr & PAGE_MASK) + PAGE_SIZE);
++	/* Pure A/D permission upgrade: kwemu never caches A=0 or D=0 writes. */
 +	return true;
 +}
 +
@@ -446,17 +452,125 @@ new file mode 100644
 +/* ---------------------------------------------------------------------- */
 +
 +/*
-+ * The kernel address of @len bytes (within one page) at user @uaddr, faulted
-+ * in. SMP: valid until the caller's next poll point (an interrupt enable,
-+ * cpu_relax(), idle), which the copies below do not reach: a CPU that
-+ * unmaps the page or frees the page table waits for this CPU's answer to
-+ * its TLB shootdown first (tlb.c), as gup-fast relies on interrupts being
-+ * off.
++ * Per-CPU 4-entry direct-mapped split read/write uaccess translation cache.
++ *
++ * Entries are populated only for mm == kw_loaded_mm (so every flush_tlb_*()
++ * for mm reaches this CPU via local flush, SMP IPI, or deferred lazy/jit_busy
++ * generation bump in kw_flush_cpus()). Read slots guarantee V|U|R|A; write
++ * slots guarantee V|U|W|A|D. Full invalidation is an O(1) generation bump.
 + */
-+void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
++#define KW_UAC_BITS	2
++#define KW_UAC_SIZE	(1U << KW_UAC_BITS)
++#define KW_UAC_MASK	(KW_UAC_SIZE - 1)
++
++struct kw_uac_slot {
++	u64 gen;		/* valid iff gen == cache.gen (0 = invalid) */
++	unsigned long vpn;	/* addr >> PAGE_SHIFT */
++	struct mm_struct *mm;
++	unsigned long kpage;	/* pfn << PAGE_SHIFT (direct-map kernel addr) */
++};
++
++struct kw_uac_cache {
++#ifdef CONFIG_SMP
++	atomic64_t gen;
++#else
++	u64 gen;
++#endif
++	struct kw_uac_slot r[KW_UAC_SIZE];
++	struct kw_uac_slot w[KW_UAC_SIZE];
++} __aligned(128);
++
++#ifdef CONFIG_SMP
++static DEFINE_PER_CPU_ALIGNED(struct kw_uac_cache, kw_uac_pcpu) = {
++	.gen = ATOMIC64_INIT(1),
++};
++
++static inline struct kw_uac_cache *kw_uac_this(void)
 +{
-+	unsigned long addr = (unsigned long)uaddr;
-+	struct mm_struct *mm = current->mm;
++	return this_cpu_ptr(&kw_uac_pcpu);
++}
++
++static inline u64 kw_uac_gen_read(const struct kw_uac_cache *c)
++{
++	return (u64)atomic64_read(&c->gen);
++}
++
++void kw_uaccess_invalidate_local(void)
++{
++	atomic64_inc(&kw_uac_this()->gen);
++}
++
++void kw_uaccess_invalidate_cpu(int cpu)
++{
++	atomic64_inc(&per_cpu(kw_uac_pcpu, cpu).gen);
++}
++#else
++static struct kw_uac_cache kw_uac_up = {
++	.gen = 1,
++};
++
++static inline struct kw_uac_cache *kw_uac_this(void)
++{
++	return &kw_uac_up;
++}
++
++static inline u64 kw_uac_gen_read(const struct kw_uac_cache *c)
++{
++	return READ_ONCE(c->gen);
++}
++
++void kw_uaccess_invalidate_local(void)
++{
++	kw_uac_up.gen++;
++}
++#endif
++
++void kw_uaccess_invalidate_range(unsigned long start, unsigned long end)
++{
++	unsigned long s = start >> PAGE_SHIFT;
++	unsigned long e;
++	struct kw_uac_cache *c;
++
++	if (end <= start || end > TASK_SIZE) {
++		kw_uaccess_invalidate_local();
++		return;
++	}
++	e = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
++	if (e - s >= KW_UAC_SIZE) {
++		kw_uaccess_invalidate_local();
++		return;
++	}
++	c = kw_uac_this();
++	for (; s < e; s++) {
++		unsigned int idx = s & KW_UAC_MASK;
++
++		c->r[idx].gen = 0;
++		c->w[idx].gen = 0;
++	}
++}
++
++static inline void kw_uac_fill(struct mm_struct *mm, unsigned long vpn,
++			       unsigned long kpage, bool write)
++{
++	if (likely(mm == kw_loaded_mm)) {
++		struct kw_uac_cache *c = kw_uac_this();
++		struct kw_uac_slot *s = &(write ? c->w : c->r)[vpn & KW_UAC_MASK];
++
++		s->vpn = vpn;
++		s->mm = mm;
++		s->kpage = kpage;
++		s->gen = kw_uac_gen_read(c);
++	}
++}
++
++/*
++ * Slow path of kw_user_addr(): walk the Sv48 page tables, set A/D bits, and
++ * fault pages in on miss. Kept noinline so the fast path stays a leaf
++ * function with zero shadow-stack frame allocation on cache hit.
++ */
++static noinline void *kw_user_addr_slow(struct mm_struct *mm,
++					unsigned long addr, bool write)
++{
 +	int rounds = 0, code;
 +
 +	/*
@@ -474,9 +588,6 @@ new file mode 100644
 +	 * kernel does not poll the tick). Under host load other threads were
 +	 * seen to take the page away up to 17 times in a row.
 +	 */
-+	if (!mm || addr >= TASK_SIZE || TASK_SIZE - addr < len)
-+		return NULL;
-+
 +	for (;;) {
 +		pte_t *ptep = kw_walk(mm, addr);
 +		unsigned long v = ptep ? pte_val(READ_ONCE(*ptep)) : 0;
@@ -486,15 +597,15 @@ new file mode 100644
 +		if ((v & need) == need) {
 +			unsigned long ad = _PAGE_ACCESSED |
 +					   (write ? _PAGE_DIRTY : 0);
++			unsigned long kpage;
 +
 +			if ((v & ad) != ad) {
 +				if (!kw_set_ad(ptep, v, ad))
 +					continue;	/* changed under us: walk again */
-+				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
-+						   (addr & PAGE_MASK) + PAGE_SIZE);
 +			}
-+			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
-+					(addr & ~PAGE_MASK));
++			kpage = __page_val_to_pfn(v) << PAGE_SHIFT;
++			kw_uac_fill(mm, addr >> PAGE_SHIFT, kpage, write);
++			return (void *)(kpage | (addr & ~PAGE_MASK));
 +		}
 +
 +		if (faulthandler_disabled())
@@ -519,6 +630,40 @@ new file mode 100644
 +	}
 +}
 +
++static __always_inline void *kw_user_addr_fast(struct mm_struct *mm,
++					       unsigned long addr, size_t len,
++					       bool write)
++{
++	struct kw_uac_cache *c;
++	struct kw_uac_slot *s;
++	unsigned long vpn;
++	u64 gen;
++
++	if (unlikely(!mm || addr >= TASK_SIZE || TASK_SIZE - addr < len))
++		return NULL;
++
++	c = kw_uac_this();
++	gen = kw_uac_gen_read(c);
++	vpn = addr >> PAGE_SHIFT;
++	s = &(write ? c->w : c->r)[vpn & KW_UAC_MASK];
++	if (likely(s->gen == gen && s->vpn == vpn && s->mm == mm))
++		return (void *)(s->kpage | (addr & ~PAGE_MASK));
++	return kw_user_addr_slow(mm, addr, write);
++}
++
++/*
++ * The kernel address of @len bytes (within one page) at user @uaddr, faulted
++ * in. SMP: valid until the caller's next poll point (an interrupt enable,
++ * cpu_relax(), idle), which the copies below do not reach: a CPU that
++ * unmaps the page or frees the page table waits for this CPU's answer to
++ * its TLB shootdown first (tlb.c), as gup-fast relies on interrupts being
++ * off.
++ */
++void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
++{
++	return kw_user_addr_fast(current->mm, (unsigned long)uaddr, len, write);
++}
++
 +static inline unsigned long chunk_len(unsigned long addr, unsigned long n)
 +{
 +	unsigned long left = PAGE_SIZE - (addr & ~PAGE_MASK);
@@ -530,10 +675,11 @@ new file mode 100644
 +				 unsigned long n)
 +{
 +	unsigned long addr = (unsigned long)from;
++	struct mm_struct *mm = current->mm;
 +
 +	while (n) {
 +		unsigned long len = chunk_len(addr, n);
-+		void *p = kw_user_addr((void __user *)addr, len, false);
++		void *p = kw_user_addr_fast(mm, addr, len, false);
 +
 +		if (!p)
 +			break;
@@ -550,10 +696,11 @@ new file mode 100644
 +			       unsigned long n)
 +{
 +	unsigned long addr = (unsigned long)to;
++	struct mm_struct *mm = current->mm;
 +
 +	while (n) {
 +		unsigned long len = chunk_len(addr, n);
-+		void *p = kw_user_addr((void __user *)addr, len, true);
++		void *p = kw_user_addr_fast(mm, addr, len, true);
 +
 +		if (!p)
 +			break;
@@ -569,10 +716,11 @@ new file mode 100644
 +unsigned long __clear_user(void __user *to, unsigned long n)
 +{
 +	unsigned long addr = (unsigned long)to;
++	struct mm_struct *mm = current->mm;
 +
 +	while (n) {
 +		unsigned long len = chunk_len(addr, n);
-+		void *p = kw_user_addr((void __user *)addr, len, true);
++		void *p = kw_user_addr_fast(mm, addr, len, true);
 +
 +		if (!p)
 +			break;
@@ -583,3 +731,130 @@ new file mode 100644
 +	return n;
 +}
 +EXPORT_SYMBOL(__clear_user);
++
++long strncpy_from_user(char *dst, const char __user *src, long count)
++{
++	const struct word_at_a_time constants = WORD_AT_A_TIME_CONSTANTS;
++	unsigned long src_addr = (unsigned long)untagged_addr(src);
++	unsigned long max_addr = TASK_SIZE_MAX;
++	unsigned long max, res = 0;
++	struct mm_struct *mm;
++
++	might_fault();
++	if (should_fail_usercopy())
++		return -EFAULT;
++	if (unlikely(count <= 0))
++		return 0;
++
++	kasan_check_write(dst, count);
++	check_object_size(dst, count, false);
++
++	if (unlikely(src_addr >= max_addr))
++		return -EFAULT;
++
++	mm = current->mm;
++	if (unlikely(!mm))
++		return -EFAULT;
++
++	max = max_addr - src_addr;
++	if (max > (unsigned long)count)
++		max = (unsigned long)count;
++
++	while (max) {
++		unsigned long len = chunk_len(src_addr + res, max);
++		const char *p = kw_user_addr_fast(mm, src_addr + res, len, false);
++		unsigned long n = len;
++
++		if (unlikely(!p))
++			return -EFAULT;
++
++		while (n >= sizeof(unsigned long)) {
++			unsigned long c, data, mask;
++
++			c = get_unaligned((const unsigned long *)p);
++			if (has_zero(c, &data, &constants)) {
++				data = prep_zero_mask(c, data, &constants);
++				data = create_zero_mask(data);
++				mask = zero_bytemask(data);
++				put_unaligned(c & mask,
++					      (unsigned long *)(dst + res));
++				return res + find_zero(data);
++			}
++			put_unaligned(c, (unsigned long *)(dst + res));
++			p += sizeof(unsigned long);
++			res += sizeof(unsigned long);
++			n -= sizeof(unsigned long);
++		}
++
++		while (n) {
++			char c = *p++;
++
++			dst[res] = c;
++			if (!c)
++				return res;
++			res++;
++			n--;
++		}
++
++		max -= len;
++	}
++
++	return res >= (unsigned long)count ? res : -EFAULT;
++}
++EXPORT_SYMBOL(strncpy_from_user);
++
++long strnlen_user(const char __user *str, long count)
++{
++	const struct word_at_a_time constants = WORD_AT_A_TIME_CONSTANTS;
++	unsigned long src_addr = (unsigned long)untagged_addr(str);
++	unsigned long max_addr = TASK_SIZE_MAX;
++	unsigned long max, res = 0;
++	struct mm_struct *mm;
++
++	might_fault();
++	if (unlikely(count <= 0 || src_addr >= max_addr))
++		return 0;
++
++	mm = current->mm;
++	if (unlikely(!mm))
++		return 0;
++
++	max = max_addr - src_addr;
++	if (max > (unsigned long)count)
++		max = (unsigned long)count;
++
++	while (max) {
++		unsigned long len = chunk_len(src_addr + res, max);
++		const char *p = kw_user_addr_fast(mm, src_addr + res, len, false);
++		unsigned long n = len;
++
++		if (unlikely(!p))
++			return 0;
++
++		while (n >= sizeof(unsigned long)) {
++			unsigned long c, data;
++
++			c = get_unaligned((const unsigned long *)p);
++			if (has_zero(c, &data, &constants)) {
++				data = prep_zero_mask(c, data, &constants);
++				data = create_zero_mask(data);
++				return res + find_zero(data) + 1;
++			}
++			p += sizeof(unsigned long);
++			res += sizeof(unsigned long);
++			n -= sizeof(unsigned long);
++		}
++
++		while (n) {
++			if (!*p++)
++				return res + 1;
++			res++;
++			n--;
++		}
++
++		max -= len;
++	}
++
++	return res >= (unsigned long)count ? count + 1 : 0;
++}
++EXPORT_SYMBOL(strnlen_user);

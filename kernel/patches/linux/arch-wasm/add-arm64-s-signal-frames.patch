@@ -11,12 +11,57 @@ svc #0), which mm/sigpage.c maps into every process at exec.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/kernel/signal.c | 324 ++++++++++++++++++++++++++++++++++++++
- arch/wasm/mm/sigpage.c    |  76 +++++++++
- 2 files changed, 400 insertions(+)
+ arch/wasm/include/asm/vdso.h |  38 +++
+ arch/wasm/kernel/signal.c    | 324 ++++++++++++++++++++++
+ arch/wasm/mm/vdso.c          | 521 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 883 insertions(+)
+ create mode 100644 arch/wasm/include/asm/vdso.h
  create mode 100644 arch/wasm/kernel/signal.c
- create mode 100644 arch/wasm/mm/sigpage.c
+ create mode 100644 arch/wasm/mm/vdso.c
 
+diff --git a/arch/wasm/include/asm/vdso.h b/arch/wasm/include/asm/vdso.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/vdso.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_VDSO_H
++#define _ASM_WASM_VDSO_H
++
++#include <linux/types.h>
++
++/* Flags in struct kw_vvar.flags */
++#define KW_VVAR_F_USE_CNTVCT	(1U << 0)	/* UP fine clocks use CNTVCT_EL0 */
++#define KW_VVAR_F_USE_COARSE	(1U << 1)	/* root time_ns: *_COARSE in vDSO */
++#define KW_VVAR_F_UP		(1U << 2)	/* UP: getcpu returns (0, 0) */
++
++struct kw_vvar {
++	u32 seq;		/*  0: seqlock (odd while updating) */
++	u32 flags;		/*  4: KW_VVAR_F_* */
++	u64 mono_base_ns;	/*  8: monotonic ns at anchor (high-water floor) */
++	u64 mono_anchor_icount;	/* 16: CNTVCT_EL0 (cpu->icount) at anchor */
++	u64 mult_ns_shift20;	/* 24: conservative ns/insn << 20 */
++	u64 max_delta_ns;	/* 32: clamp on interpolated delta (ns) */
++	s64 real_off_ns;	/* 40: CLOCK_REALTIME - CLOCK_MONOTONIC */
++	s64 boot_off_ns;	/* 48: CLOCK_BOOTTIME - CLOCK_MONOTONIC */
++	u64 coarse_mono_ns;	/* 56: CLOCK_MONOTONIC_COARSE (ns) */
++	u64 coarse_real_ns;	/* 64: CLOCK_REALTIME_COARSE (ns) */
++	u64 coarse_res_ns;	/* 72: CLOCK_*_COARSE resolution (ns) */
++};
++
++/* Offset of __kernel_rt_sigreturn inside the [vdso] ELF page. */
++#define KW_VDSO_CODE_OFF	0x400UL
++#define KW_VDSO_SIGRETURN_OFF	KW_VDSO_CODE_OFF
++
++/* Whether [vvar]+[vdso] is enabled (default true; kw.vdso=0 uses [sigpage]). */
++extern bool kw_vdso_enabled;
++
++/* Update [vvar] timekeeping state (traps.c slice boundary, time.c tick). */
++void kw_vvar_update(u64 icount, u32 rate);
++void kw_vvar_update_coarse(void);
++
++#endif /* _ASM_WASM_VDSO_H */
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 new file mode 100644
 --- /dev/null
@@ -346,26 +391,393 @@ new file mode 100644
 +	return 0;
 +}
 +arch_initcall(init_signal_minsigstksz);
-diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
+diff --git a/arch/wasm/mm/vdso.c b/arch/wasm/mm/vdso.c
 new file mode 100644
 --- /dev/null
-+++ b/arch/wasm/mm/sigpage.c
-@@ -0,0 +1,76 @@
++++ b/arch/wasm/mm/vdso.c
+@@ -0,0 +1,521 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * The signal return trampoline page (there is no vDSO). Mapped read+exec
-+ * into every process at exec; a handler whose sigaction has no
-+ * SA_RESTORER returns to it through x30 (signal.c).
++ * Minimal 2-page [vvar] + [vdso] for AArch64 user space on arch/wasm.
++ *
++ * [vvar] (RO, mapped at vdso_base - PAGE_SIZE) holds struct kw_vvar, updated
++ * at slice boundaries and timer ticks with a strict monotonic high-water-mark
++ * floor. [vdso] (RX) is a single-page AArch64 ET_DYN ELF with SysV DT_HASH
++ * (musl & glibc) and VERDEF "LINUX_2.6.39" (required by glibc aarch64),
++ * exporting __kernel_rt_sigreturn, __kernel_clock_getres,
++ * __kernel_clock_gettime, __kernel_gettimeofday, and __kernel_getcpu.
++ *
++ * On UP, fine clocks interpolate via CNTVCT_EL0 (~15-20 ns) and *_COARSE
++ * clocks read [vvar] directly (~6 ns). On SMP, *_COARSE clocks read [vvar]
++ * (~6 ns) while fine clocks fall back cleanly to SVC to avoid cross-CPU
++ * icount skew. Processes in a non-root time namespace get a zero-flags
++ * [vvar] page so every clock falls back to SVC and applies timens offsets.
++ *
++ * Boot parameter kw.vdso=0 restores the legacy 1-page [sigpage] mapping with
++ * no AT_SYSINFO_EHDR.
 + */
 +
 +#include <linux/binfmts.h>
++#include <linux/build_bug.h>
 +#include <linux/elf.h>
 +#include <linux/err.h>
 +#include <linux/init.h>
++#include <linux/jiffies.h>
 +#include <linux/mm.h>
 +#include <linux/mman.h>
++#include <linux/nsproxy.h>
++#include <linux/param.h>
++#include <linux/string.h>
++#include <linux/time_namespace.h>
++#include <linux/timekeeping.h>
++#include <asm/vdso.h>
++
++#ifndef DT_VERSYM
++#define DT_VERSYM	0x6ffffff0
++#endif
++#ifndef DT_VERDEF
++#define DT_VERDEF	0x6ffffffc
++#endif
++#ifndef DT_VERDEFNUM
++#define DT_VERDEFNUM	0x6ffffffd
++#endif
++#ifndef VER_FLG_BASE
++#define VER_FLG_BASE	0x1
++#endif
++
++bool kw_vdso_enabled __ro_after_init = true;
++
++static int __init kw_vdso_param(char *arg)
++{
++	bool val;
++
++	if (!arg || kstrtobool(arg, &val))
++		return -EINVAL;
++	kw_vdso_enabled = val;
++	return 0;
++}
++early_param("kw.vdso", kw_vdso_param);
 +
 +static struct page *sigpage;
++static struct page *vdso_page;
++static struct page *vvar_page;
++static struct page *vvar_fallback_page;
++static struct kw_vvar *kw_vvar_data;
++
++/*
++ * Assembled AArch64 vDSO .text (624 bytes, ARMv8.0-A base, position-independent
++ * via adrp x9, . ; sub x9, x9, #0x1000). Symbol offsets relative to 0x400:
++ *   0x000 __kernel_rt_sigreturn  (size 0x008)
++ *   0x008 __kernel_clock_getres  (size 0x05c)
++ *   0x064 __kernel_clock_gettime (size 0x114)
++ *   0x178 __kernel_gettimeofday  (size 0x0a8)
++ *   0x220 __kernel_getcpu        (size 0x034)
++ */
++static const u32 kw_vdso_code[] __initconst = {
++	0xd2801168U, 0xd4000001U, 0x7100041fU, 0x54000149U,
++	0x71001c1fU, 0x54000100U, 0x7100141fU, 0x54000160U,
++	0x7100181fU, 0x54000120U, 0xd2800e48U, 0xd4000001U,
++	0xd65f03c0U, 0xb4000141U, 0xd2800022U, 0xa900083fU,
++	0xd2800000U, 0xd65f03c0U, 0xb40000a1U, 0x90000009U,
++	0xd1400529U, 0xf9402522U, 0xa900083fU, 0xd2800000U,
++	0xd65f03c0U, 0xb4000841U, 0x90000009U, 0xd1400529U,
++	0xb940052aU, 0x7100141fU, 0x54000580U, 0x7100181fU,
++	0x54000420U, 0x7100041fU, 0x54000069U, 0x71001c1fU,
++	0x540006e1U, 0x360006caU, 0x88dffd2bU, 0x3707ffebU,
++	0xf9400522U, 0xf9400923U, 0xf9400d24U, 0xf9401125U,
++	0xd2800006U, 0x35000060U, 0xf9401526U, 0x14000004U,
++	0x71001c1fU, 0x54000041U, 0xf9401926U, 0xd53be047U,
++	0xd50339bfU, 0xb940012cU, 0x6b0c017fU, 0x54fffde1U,
++	0xeb0300e7U, 0x9a87b3e7U, 0x9b047ce7U, 0xd354fce7U,
++	0xeb0500ffU, 0x9a8780a7U, 0x8b070042U, 0x8b060042U,
++	0x14000012U, 0x3608034aU, 0x88dffd2bU, 0x3707ffebU,
++	0xf9401d22U, 0xd50339bfU, 0xb940012cU, 0x6b0c017fU,
++	0x54ffff41U, 0x14000009U, 0x3608022aU, 0x88dffd2bU,
++	0x3707ffebU, 0xf9402122U, 0xd50339bfU, 0xb940012cU,
++	0x6b0c017fU, 0x54ffff41U, 0xd349fc43U, 0x58000864U,
++	0x9bc47c63U, 0xd354fc63U, 0x58000845U, 0x9b058864U,
++	0xa9001023U, 0xd2800000U, 0xd65f03c0U, 0xd2800e28U,
++	0xd4000001U, 0xd65f03c0U, 0xb50004e1U, 0xb4000480U,
++	0x90000009U, 0xd1400529U, 0xb940052aU, 0x3600044aU,
++	0x88dffd2bU, 0x3707ffebU, 0xf9400522U, 0xf9400923U,
++	0xf9400d24U, 0xf9401125U, 0xf9401526U, 0xd53be047U,
++	0xd50339bfU, 0xb940012cU, 0x6b0c017fU, 0x54fffea1U,
++	0xeb0300e7U, 0x9a87b3e7U, 0x9b047ce7U, 0xd354fce7U,
++	0xeb0500ffU, 0x9a8780a7U, 0x8b070042U, 0x8b060042U,
++	0xd349fc43U, 0x580003a4U, 0x9bc47c63U, 0xd354fc63U,
++	0x58000385U, 0x9b058864U, 0xd343fc84U, 0x58000365U,
++	0x9bc57c84U, 0xd346fc84U, 0xa9001003U, 0xd2800000U,
++	0xd65f03c0U, 0xd2801528U, 0xd4000001U, 0xd65f03c0U,
++	0x90000009U, 0xd1400529U, 0xb940052aU, 0x361000eaU,
++	0xb4000040U, 0xb900001fU, 0xb4000041U, 0xb900003fU,
++	0xd2800000U, 0xd65f03c0U, 0xd2801508U, 0xd4000001U,
++	0xd65f03c0U, 0xd503201fU, 0x36b4a598U, 0x89705f41U,
++	0x3b9aca00U, 0x00000000U, 0x8d4fdf3cU, 0x83126e97U,
++};
++
++/* Layout offsets inside the 4 KiB [vdso] ELF image. */
++#define VDSO_PHDR_OFF		0x040U
++#define VDSO_DYN_OFF		0x0c0U
++#define VDSO_HASH_OFF		0x160U
++#define VDSO_SYMTAB_OFF		0x1a0U
++#define VDSO_STRTAB_OFF		0x280U
++#define VDSO_VERSYM_OFF		0x340U
++#define VDSO_VERDEF_OFF		0x350U
++#define VDSO_HASH_NBUCKETS	7U
++#define VDSO_NSYMS		6U
++
++static u32 __init vdso_elf_hash(const char *name)
++{
++	u32 h = 0, g;
++
++	while (*name) {
++		h = (h << 4) + (unsigned char)*name++;
++		g = h & 0xf0000000U;
++		if (g)
++			h ^= g >> 24;
++		h &= ~g;
++	}
++	return h;
++}
++
++static void __init vdso_build_elf(u8 *img)
++{
++	static const struct {
++		const char *name;
++		u32 off;
++		u32 size;
++	} syms[] = {
++		{ "__kernel_rt_sigreturn",  0x000U, 0x008U },
++		{ "__kernel_clock_getres",  0x008U, 0x05cU },
++		{ "__kernel_clock_gettime", 0x064U, 0x114U },
++		{ "__kernel_gettimeofday",  0x178U, 0x0a8U },
++		{ "__kernel_getcpu",        0x220U, 0x034U },
++	};
++	Elf64_Ehdr *ehdr = (Elf64_Ehdr *)img;
++	Elf64_Phdr *phdr = (Elf64_Phdr *)(img + VDSO_PHDR_OFF);
++	Elf64_Dyn *dyn = (Elf64_Dyn *)(img + VDSO_DYN_OFF);
++	u32 *hash = (u32 *)(img + VDSO_HASH_OFF);
++	u32 *buckets = hash + 2;
++	u32 *chains = buckets + VDSO_HASH_NBUCKETS;
++	Elf64_Sym *symtab = (Elf64_Sym *)(img + VDSO_SYMTAB_OFF);
++	char *strtab = (char *)(img + VDSO_STRTAB_OFF);
++	u16 *versym = (u16 *)(img + VDSO_VERSYM_OFF);
++	u8 *verdef_p = img + VDSO_VERDEF_OFF;
++	Elf64_Verdef *vd1, *vd2;
++	Elf64_Verdaux *vda1, *vda2;
++	u32 str_off = 1, soname_off, ver_off, i;
++	const char *soname = "linux-vdso.so.1";
++	const char *verstr = "LINUX_2.6.39";
++
++	BUILD_BUG_ON(ARRAY_SIZE(syms) + 1 != VDSO_NSYMS);
++	BUILD_BUG_ON(KW_VDSO_CODE_OFF + sizeof(kw_vdso_code) > PAGE_SIZE);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, seq) != 0);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, flags) != 4);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, mono_base_ns) != 8);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, mono_anchor_icount) != 16);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, mult_ns_shift20) != 24);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, max_delta_ns) != 32);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, real_off_ns) != 40);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, boot_off_ns) != 48);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, coarse_mono_ns) != 56);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, coarse_real_ns) != 64);
++	BUILD_BUG_ON(offsetof(struct kw_vvar, coarse_res_ns) != 72);
++
++	/* ELF header */
++	memcpy(ehdr->e_ident, ELFMAG, SELFMAG);
++	ehdr->e_ident[EI_CLASS] = ELFCLASS64;
++	ehdr->e_ident[EI_DATA] = ELFDATA2LSB;
++	ehdr->e_ident[EI_VERSION] = EV_CURRENT;
++	ehdr->e_ident[EI_OSABI] = ELFOSABI_NONE;
++	ehdr->e_type = ET_DYN;
++	ehdr->e_machine = EM_AARCH64;
++	ehdr->e_version = EV_CURRENT;
++	ehdr->e_phoff = VDSO_PHDR_OFF;
++	ehdr->e_ehsize = sizeof(*ehdr);
++	ehdr->e_phentsize = sizeof(*phdr);
++	ehdr->e_phnum = 2;
++
++	/* Program headers: PT_LOAD (RX full page) + PT_DYNAMIC */
++	phdr[0].p_type = PT_LOAD;
++	phdr[0].p_flags = PF_R | PF_X;
++	phdr[0].p_offset = 0;
++	phdr[0].p_vaddr = 0;
++	phdr[0].p_paddr = 0;
++	phdr[0].p_filesz = PAGE_SIZE;
++	phdr[0].p_memsz = PAGE_SIZE;
++	phdr[0].p_align = PAGE_SIZE;
++
++	phdr[1].p_type = PT_DYNAMIC;
++	phdr[1].p_flags = PF_R;
++	phdr[1].p_offset = VDSO_DYN_OFF;
++	phdr[1].p_vaddr = VDSO_DYN_OFF;
++	phdr[1].p_paddr = VDSO_DYN_OFF;
++	phdr[1].p_filesz = 10 * sizeof(Elf64_Dyn);
++	phdr[1].p_memsz = 10 * sizeof(Elf64_Dyn);
++	phdr[1].p_align = 8;
++
++	/* String table: \0 + soname + version + symbol names */
++	soname_off = str_off;
++	memcpy(strtab + str_off, soname, strlen(soname) + 1);
++	str_off += strlen(soname) + 1;
++
++	ver_off = str_off;
++	memcpy(strtab + str_off, verstr, strlen(verstr) + 1);
++	str_off += strlen(verstr) + 1;
++
++	/* SysV hash header */
++	hash[0] = VDSO_HASH_NBUCKETS;
++	hash[1] = VDSO_NSYMS;
++
++	/* Symbol table + hash chains + versym */
++	versym[0] = 0;
++	for (i = 0; i < ARRAY_SIZE(syms); i++) {
++		u32 idx = i + 1;
++		u32 b = vdso_elf_hash(syms[i].name) % VDSO_HASH_NBUCKETS;
++
++		symtab[idx].st_name = str_off;
++		symtab[idx].st_info = ((STB_GLOBAL << 4) | STT_FUNC);
++		symtab[idx].st_other = 0;
++		symtab[idx].st_shndx = 1;
++		symtab[idx].st_value = KW_VDSO_CODE_OFF + syms[i].off;
++		symtab[idx].st_size = syms[i].size;
++		versym[idx] = 2; /* LINUX_2.6.39 */
++
++		chains[idx] = buckets[b];
++		buckets[b] = idx;
++
++		memcpy(strtab + str_off, syms[i].name, strlen(syms[i].name) + 1);
++		str_off += strlen(syms[i].name) + 1;
++	}
++
++	/* VERDEF: 1 = linux-vdso.so.1 (BASE), 2 = LINUX_2.6.39 */
++	vd1 = (Elf64_Verdef *)verdef_p;
++	vda1 = (Elf64_Verdaux *)(verdef_p + sizeof(Elf64_Verdef));
++	vd1->vd_version = 1;
++	vd1->vd_flags = VER_FLG_BASE;
++	vd1->vd_ndx = 1;
++	vd1->vd_cnt = 1;
++	vd1->vd_hash = vdso_elf_hash(soname);
++	vd1->vd_aux = sizeof(Elf64_Verdef);
++	vd1->vd_next = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux);
++	vda1->vda_name = soname_off;
++	vda1->vda_next = 0;
++
++	vd2 = (Elf64_Verdef *)(verdef_p + vd1->vd_next);
++	vda2 = (Elf64_Verdaux *)((u8 *)vd2 + sizeof(Elf64_Verdef));
++	vd2->vd_version = 1;
++	vd2->vd_flags = 0;
++	vd2->vd_ndx = 2;
++	vd2->vd_cnt = 1;
++	vd2->vd_hash = vdso_elf_hash(verstr);
++	vd2->vd_aux = sizeof(Elf64_Verdef);
++	vd2->vd_next = 0;
++	vda2->vda_name = ver_off;
++	vda2->vda_next = 0;
++
++	/* Dynamic section */
++	dyn[0] = (Elf64_Dyn){ .d_tag = DT_HASH,      .d_un.d_ptr = VDSO_HASH_OFF };
++	dyn[1] = (Elf64_Dyn){ .d_tag = DT_STRTAB,    .d_un.d_ptr = VDSO_STRTAB_OFF };
++	dyn[2] = (Elf64_Dyn){ .d_tag = DT_SYMTAB,    .d_un.d_ptr = VDSO_SYMTAB_OFF };
++	dyn[3] = (Elf64_Dyn){ .d_tag = DT_STRSZ,     .d_un.d_val = str_off };
++	dyn[4] = (Elf64_Dyn){ .d_tag = DT_SYMENT,    .d_un.d_val = sizeof(Elf64_Sym) };
++	dyn[5] = (Elf64_Dyn){ .d_tag = DT_SONAME,    .d_un.d_val = soname_off };
++	dyn[6] = (Elf64_Dyn){ .d_tag = DT_VERSYM,    .d_un.d_ptr = VDSO_VERSYM_OFF };
++	dyn[7] = (Elf64_Dyn){ .d_tag = DT_VERDEF,    .d_un.d_ptr = VDSO_VERDEF_OFF };
++	dyn[8] = (Elf64_Dyn){ .d_tag = DT_VERDEFNUM, .d_un.d_val = 2 };
++	dyn[9] = (Elf64_Dyn){ .d_tag = DT_NULL,      .d_un.d_val = 0 };
++
++	/* AArch64 vDSO code */
++	memcpy(img + KW_VDSO_CODE_OFF, kw_vdso_code, sizeof(kw_vdso_code));
++}
++
++/*
++ * Update [vvar] at a slice boundary (UP: full monotonic floor + CNTVCT
++ * interpolation; SMP: coarse clocks only, fine clocks use SVC).
++ */
++static DEFINE_RAW_SPINLOCK(kw_vvar_lock);
++
++void kw_vvar_update(u64 icount, u32 rate)
++{
++	struct kw_vvar *v = kw_vvar_data;
++	unsigned long flags;
++	u64 cmono, creal, cboot;
++	u32 seq;
++
++	if (unlikely(!v))
++		return;
++
++	raw_spin_lock_irqsave(&kw_vvar_lock, flags);
++	cmono = ktime_get_coarse_ns();
++	creal = ktime_get_coarse_real_ns();
++	cboot = ktime_get_coarse_boottime_ns();
++
++	if (IS_ENABLED(CONFIG_SMP)) {
++		seq = READ_ONCE(v->seq);
++		WRITE_ONCE(v->seq, seq + 1);
++		smp_wmb();
++		v->coarse_mono_ns = cmono;
++		v->coarse_real_ns = creal;
++		smp_wmb();
++		WRITE_ONCE(v->seq, seq + 2);
++		raw_spin_unlock_irqrestore(&kw_vvar_lock, flags);
++		return;
++	}
++
++	{
++		u64 mono = ktime_get_mono_fast_ns();
++		u64 delta_ic = icount >= v->mono_anchor_icount ?
++			       icount - v->mono_anchor_icount : 0;
++		u64 est_delta = min((delta_ic * v->mult_ns_shift20) >> 20,
++				    v->max_delta_ns);
++		u64 est_end = v->mono_base_ns + est_delta;
++		u64 new_base = max(mono, est_end);
++		/* Conservative 0.75x rate scaling so host_now >= est_end >99.9%. */
++		u64 mult = div64_u64(1024ULL << 20, max_t(u32, rate, 50U));
++
++		mult = clamp_t(u64, (mult * 3) >> 2, 1ULL, 1ULL << 20);
++
++		seq = v->seq;
++		WRITE_ONCE(v->seq, seq + 1);
++		smp_wmb();
++		v->mono_base_ns = new_base;
++		v->mono_anchor_icount = icount;
++		v->mult_ns_shift20 = mult;
++		v->max_delta_ns = 500000ULL;
++		v->real_off_ns = (s64)(creal - cmono);
++		v->boot_off_ns = (s64)(cboot - cmono);
++		v->coarse_mono_ns = cmono;
++		v->coarse_real_ns = creal;
++		smp_wmb();
++		WRITE_ONCE(v->seq, seq + 2);
++	}
++	raw_spin_unlock_irqrestore(&kw_vvar_lock, flags);
++}
++
++void kw_vvar_update_coarse(void)
++{
++	struct kw_vvar *v = kw_vvar_data;
++	unsigned long flags;
++	u64 cmono, creal, cboot;
++	u32 seq;
++
++	if (unlikely(!v))
++		return;
++	raw_spin_lock_irqsave(&kw_vvar_lock, flags);
++	cmono = ktime_get_coarse_ns();
++	creal = ktime_get_coarse_real_ns();
++	cboot = ktime_get_coarse_boottime_ns();
++	seq = READ_ONCE(v->seq);
++	WRITE_ONCE(v->seq, seq + 1);
++	smp_wmb();
++	v->real_off_ns = (s64)(creal - cmono);
++	v->boot_off_ns = (s64)(cboot - cmono);
++	v->coarse_mono_ns = cmono;
++	v->coarse_real_ns = creal;
++	smp_wmb();
++	WRITE_ONCE(v->seq, seq + 2);
++	raw_spin_unlock_irqrestore(&kw_vvar_lock, flags);
++}
 +
 +static int sigpage_mremap(const struct vm_special_mapping *sm,
 +			  struct vm_area_struct *new_vma)
@@ -380,49 +792,127 @@ new file mode 100644
 +	.mremap = sigpage_mremap,
 +};
 +
-+static int __init sigpage_init(void)
++static int vdso_mremap(const struct vm_special_mapping *sm,
++		       struct vm_area_struct *new_vma)
++{
++	current->mm->context.vdso = new_vma->vm_start;
++	current->mm->context.sigpage = new_vma->vm_start + KW_VDSO_SIGRETURN_OFF;
++	return 0;
++}
++
++static const struct vm_special_mapping vvar_mapping = {
++	.name = "[vvar]",
++	.pages = &vvar_page,
++};
++
++static const struct vm_special_mapping vvar_fallback_mapping = {
++	.name = "[vvar]",
++	.pages = &vvar_fallback_page,
++};
++
++static const struct vm_special_mapping vdso_mapping = {
++	.name = "[vdso]",
++	.pages = &vdso_page,
++	.mremap = vdso_mremap,
++};
++
++static int __init vdso_init(void)
 +{
 +	u32 *insn;
 +
 +	sigpage = alloc_page(GFP_KERNEL | __GFP_ZERO);
-+	if (!sigpage)
++	vdso_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	vvar_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	vvar_fallback_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!sigpage || !vdso_page || !vvar_page || !vvar_fallback_page)
 +		return -ENOMEM;
++
 +	insn = page_address(sigpage);
 +	insn[0] = 0xd2801168;	/* mov x8, #139 (__NR_rt_sigreturn) */
 +	insn[1] = 0xd4000001;	/* svc #0 */
++
++	vdso_build_elf(page_address(vdso_page));
++
++	kw_vvar_data = page_address(vvar_page);
++	kw_vvar_data->coarse_res_ns = TICK_NSEC;
++	kw_vvar_data->max_delta_ns = 500000ULL;
++	kw_vvar_data->mult_ns_shift20 = (1024ULL << 20) / 400U;
++	/* Root time_ns flags: UP enables CNTVCT + COARSE + UP getcpu; SMP COARSE only. */
++	if (IS_ENABLED(CONFIG_SMP))
++		kw_vvar_data->flags = KW_VVAR_F_USE_COARSE;
++	else
++		kw_vvar_data->flags = KW_VVAR_F_USE_CNTVCT | KW_VVAR_F_USE_COARSE |
++				       KW_VVAR_F_UP;
++	((struct kw_vvar *)page_address(vvar_fallback_page))->coarse_res_ns = TICK_NSEC;
++	kw_vvar_update_coarse();
 +	return 0;
 +}
-+arch_initcall(sigpage_init);
++arch_initcall(vdso_init);
 +
 +int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 +{
 +	struct mm_struct *mm = current->mm;
 +	struct vm_area_struct *vma;
++	const struct vm_special_mapping *vvar_map;
 +	unsigned long addr;
 +	int ret = 0;
 +
 +	if (mmap_write_lock_killable(mm))
 +		return -EINTR;
 +
-+	addr = get_unmapped_area(NULL, 0, PAGE_SIZE, 0, 0);
++	if (!kw_vdso_enabled) {
++		addr = get_unmapped_area(NULL, 0, PAGE_SIZE, 0, 0);
++		if (IS_ERR_VALUE(addr)) {
++			ret = addr;
++			goto out;
++		}
++		vma = _install_special_mapping(mm, addr, PAGE_SIZE,
++					       VM_READ | VM_EXEC |
++					       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
++					       &sigpage_mapping);
++		if (IS_ERR(vma)) {
++			ret = PTR_ERR(vma);
++			goto out;
++		}
++		mm->context.sigpage = addr;
++		mm->context.vdso = 0;
++		goto out;
++	}
++
++	/* Map 2 contiguous pages: [vvar] at addr (RO), [vdso] at addr + PAGE_SIZE (RX). */
++	addr = get_unmapped_area(NULL, 0, 2 * PAGE_SIZE, 0, 0);
 +	if (IS_ERR_VALUE(addr)) {
 +		ret = addr;
 +		goto out;
 +	}
 +
-+	/*
-+	 * VM_MAYWRITE lets a debugger set a breakpoint here, as in arm64's
-+	 * vDSO: the mapping is private, so the write goes to a copy.
-+	 */
++#ifdef CONFIG_TIME_NS
++	vvar_map = (current->nsproxy &&
++		    current->nsproxy->time_ns != &init_time_ns) ?
++		   &vvar_fallback_mapping : &vvar_mapping;
++#else
++	vvar_map = &vvar_mapping;
++#endif
++
 +	vma = _install_special_mapping(mm, addr, PAGE_SIZE,
-+				       VM_READ | VM_EXEC |
-+				       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
-+				       &sigpage_mapping);
++				       VM_READ | VM_MAYREAD,
++				       vvar_map);
 +	if (IS_ERR(vma)) {
 +		ret = PTR_ERR(vma);
 +		goto out;
 +	}
-+	mm->context.sigpage = addr;
++
++	vma = _install_special_mapping(mm, addr + PAGE_SIZE, PAGE_SIZE,
++				       VM_READ | VM_EXEC |
++				       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
++				       &vdso_mapping);
++	if (IS_ERR(vma)) {
++		ret = PTR_ERR(vma);
++		goto out;
++	}
++
++	mm->context.vdso = addr + PAGE_SIZE;
++	mm->context.sigpage = addr + PAGE_SIZE + KW_VDSO_SIGRETURN_OFF;
 +out:
 +	mmap_write_unlock(mm);
 +	return ret;

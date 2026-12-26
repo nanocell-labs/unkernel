@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:47:25 +0000
+Subject: [PATCH] arch/wasm: coalesce RELRO mprotect TLB updates and wire
+ MMU_OP_SWITCH_ASID
+
+Select MMU_GATHER_MERGE_VMAS and MMU_GATHER_NO_FLUSH_CACHE on arch/wasm so multi-VMA mprotect/munmap operations coalesce into one range TLB flush while preserving kw_elf_notify_unmap() on VM_EXEC VMAs inside mprotect_fixup().
+
+Add kw_mprotect_coalesce_flush() in arch/wasm/mm/tlb.c called at the end of do_mprotect_pkey() to issue one contiguous kw_host_jit_mmu(MMU_OP_PROTECT / MMU_OP_UNMAP) over the inward-aligned full host-granule span (cutting dynamic-linker .so RELRO mprotect storms while keeping exact 4 KiB sub-page precision on partial head/tail granules).
+
+Wire MMU_OP_SWITCH_ASID (6) in switch_mm() and MMU_OP_EVICT_ASID (8) in kw_mm_release() when supported by the host hardware MMU (0 new Wasm imports, re-probed across snapshot restore).
+---
+ arch/wasm/Kconfig                |  2 +
+ arch/wasm/include/asm/tlbflush.h |  2 +
+ arch/wasm/mm/tlb.c               | 92 +++++++++++++++++++++++++++++++-
+ mm/mprotect.c                    |  6 +++
+ 4 files changed, 100 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -47,6 +47,8 @@ config WASM
+ 	select CMA
+ 	select HAVE_ARCH_MMAP_RND_BITS
+ 	select LOCK_MM_AND_FIND_VMA
++	select MMU_GATHER_MERGE_VMAS
++	select MMU_GATHER_NO_FLUSH_CACHE
+ 	select ARCH_HAS_STRNCPY_FROM_USER
+ 	select ARCH_HAS_STRNLEN_USER
+ 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
+--- a/arch/wasm/include/asm/tlbflush.h
++++ b/arch/wasm/include/asm/tlbflush.h
+@@ -14,6 +14,8 @@ void flush_tlb_mm(struct mm_struct *mm);
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 		     unsigned long end);
++void kw_mprotect_coalesce_flush(struct mm_struct *mm, unsigned long start,
++				unsigned long end, unsigned long prot);
+ 
+ /* Software uaccess page-cache invalidation hooks (mm/fault.c). */
+ void kw_uaccess_invalidate_local(void);
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -23,6 +23,9 @@
+ #include <linux/mm.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/kw_park.h>
++#include <linux/mman.h>
++#include <linux/notifier.h>
+ #include <linux/sizes.h>
+ #include <linux/sched.h>
+ #include <linux/smp.h>
+@@ -51,6 +54,10 @@ unsigned long kw_cpu_size;
+ #define KW_MMU_OP_UNMAP		2U
+ #define KW_MMU_OP_PROTECT	3U
+ #define KW_MMU_OP_RESET		4U
++#define KW_MMU_OP_SWITCH_ASID	6U
++#define KW_MMU_OP_BATCH		7U
++#define KW_MMU_OP_EVICT_ASID	8U
++#define KW_MMU_PROT_NONE	0U
+ #define KW_MMU_PROT_R		1U
+ #define KW_MMU_PROT_RW		2U
+ 
+@@ -59,6 +66,7 @@ int kw_host_jit_mmu(u32 op, u64 a, u64 b, u64 c)
+ 	__unkernel_import(kw_host_jit_mmu);
+ 
+ unsigned int kw_hw_mmu_gran __ro_after_init;
++static bool kw_hw_mmu_asid_ok;
+ unsigned int kw_fault_around_win_pages = 4;	/* default 16 KiB; scaled to hw_gran */
+ static int kw_fault_around_param_bytes = -1;	/* -1 = auto, 0 = off */
+ int kw_va_low = 1;
+@@ -229,13 +237,74 @@ static int kw_fault_proc_show(struct seq_file *m, void *v)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_KW_PARK
++static int kw_hw_mmu_asid_restored(struct notifier_block *nb,
++				   unsigned long action, void *data)
++{
++	if (kw_hw_mmu_gran) {
++		bool ok = kw_host_ext_has_cap(KWACCEL_CAP_ASID_MMU) ||
++			  (kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++					   __pa(swapper_pg_dir), 0, 0) == 1);
++		WRITE_ONCE(kw_hw_mmu_asid_ok, ok);
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kw_hw_mmu_asid_restore_nb = {
++	.notifier_call = kw_hw_mmu_asid_restored,
++};
++#endif
++
+ static int __init kw_fault_proc_init(void)
+ {
+ 	proc_create_single("kwfault", 0444, NULL, kw_fault_proc_show);
++#ifdef CONFIG_KW_PARK
++	kw_park_register_restore_notifier(&kw_hw_mmu_asid_restore_nb);
++#endif
+ 	return 0;
+ }
+ fs_initcall(kw_fault_proc_init);
+ 
++/*
++ * Dynamic-linker .so RELRO & contiguous mprotect coalescing: issue ONE single
++ * contiguous MMU_OP_PROTECT (or MMU_OP_UNMAP for PROT_NONE) covering the exact
++ * inward-aligned full host-granule span [ALIGN(start, gran), ALIGN_DOWN(end, gran)).
++ * Partial head/tail 4 KiB sub-pages are never touched here and are reconciled
++ * with exact 4 KiB precision by the subsequent flush_tlb_range().
++ */
++void kw_mprotect_coalesce_flush(struct mm_struct *mm, unsigned long start,
++				unsigned long end, unsigned long prot)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	u64 eff_end, lo, hi;
++	u32 mmu_prot;
++	int rc;
++
++	if (likely(!gran) || mm != kw_loaded_mm || start >= KW_HW_VA_LIMIT ||
++	    end <= start)
++		return;
++
++	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
++	lo = ALIGN((u64)start, gran);
++	hi = ALIGN_DOWN(eff_end, gran);
++	if (hi <= lo)
++		return;
++
++	if (prot & PROT_WRITE)
++		mmu_prot = KW_MMU_PROT_RW;
++	else if (prot & (PROT_READ | PROT_EXEC))
++		mmu_prot = KW_MMU_PROT_R;
++	else
++		mmu_prot = KW_MMU_PROT_NONE;
++
++	if (mmu_prot == KW_MMU_PROT_NONE)
++		rc = kw_host_jit_mmu(KW_MMU_OP_UNMAP, lo, hi - lo, 0);
++	else
++		rc = kw_host_jit_mmu(KW_MMU_OP_PROTECT, lo, hi - lo, mmu_prot);
++	if (rc == 1)
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_MPROTECT_COALESCED]);
++}
++
+ static inline void kw_hw_mmu_reset_if_kernel_mapped(void)
+ {
+ 	if (unlikely(this_cpu_read(kw_hw_mmu_kernel_mapped))) {
+@@ -450,10 +519,15 @@ static int __init kw_cpu_setup(void)
+ 				} else if (kw_fault_around_param_bytes > 0) {
+ 					kw_sync_fault_around_bytes(kw_fault_around_param_bytes);
+ 				}
+-				pr_info("kwemu: hardware MMU enabled (granularity %u B, 4 GiB aperture%s, fault_around %u KiB)\n",
++				kw_hw_mmu_asid_ok =
++					kw_host_ext_has_cap(KWACCEL_CAP_ASID_MMU) ||
++					(kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++							 __pa(swapper_pg_dir), 0, 0) == 1);
++				pr_info("kwemu: hardware MMU enabled (granularity %u B, 4 GiB aperture%s, fault_around %u KiB%s)\n",
+ 					kw_hw_mmu_gran,
+ 					kw_va_low ? ", low VA" : "",
+-					(kw_fault_around_win_pages << PAGE_SHIFT) >> 10);
++					(kw_fault_around_win_pages << PAGE_SHIFT) >> 10,
++					kw_hw_mmu_asid_ok ? ", multi-ASID" : "");
+ #ifdef CONFIG_SMP
+ 				{
+ 					int c;
+@@ -597,6 +671,12 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
+ 	this_cpu_write(kw_tlb_stale, 0);
++	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++		kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++				__pa(next->pgd), __pa(kw_loaded_mm->pgd), 0);
++		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
++	}
+ 	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+ 	kw_hw_mmu_reset_if_kernel_mapped();
+ 	kw_uaccess_invalidate_local();
+@@ -615,6 +695,12 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	}
+ 	kw_tlb_lazy = 0;
+ 	kw_tlb_stale = 0;
++	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++		kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++				__pa(next->pgd), __pa(kw_loaded_mm->pgd), 0);
++		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
++	}
+ 	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+ 	kw_hw_mmu_reset_if_kernel_mapped();
+ 	kw_uaccess_invalidate_local();
+@@ -911,6 +997,8 @@ void kw_mm_release(struct mm_struct *mm)
+ {
+ 	kw_elf_notify_mm_exit(mm);
+ 	kw_mm_oracle_mm_exit(mm);
++	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)) && mm && mm != &init_mm)
++		kw_host_jit_mmu(KW_MMU_OP_EVICT_ASID, __pa(mm->pgd), 0, 0);
+ #ifdef CONFIG_SMP
+ 	int self = get_cpu();
+ 
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -860,6 +860,8 @@ mprotect_fixup(struct vma_iterator *vmi, struct mmu_gather *tlb,
+ 	newflags = vma_flags_to_legacy(new_vma_flags);
+ 	vm_stat_account(mm, newflags, nrpages);
+ #ifdef CONFIG_WASM
++	if ((vma_flags_to_legacy(old_vma_flags) & VM_EXEC) && end > start)
++		kw_elf_notify_unmap(mm, start, end - start);
+ 	kw_mm_oracle_on_mprotect(mm);
+ #endif
+ 	perf_event_mmap(vma);
+@@ -1012,6 +1014,10 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
+ 		nstart = tmp;
+ 		prot = reqprot;
+ 	}
++#ifdef CONFIG_WASM
++	if (!error && end > start)
++		kw_mprotect_coalesce_flush(current->mm, start, end, reqprot);
++#endif
+ 	tlb_finish_mmu(&tlb);
+ 
+ 	if (!error && tmp < end)

@@ -22,20 +22,22 @@ compile (kwemu's jit_busy), which flushes before it next runs user code.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/cacheflush.h  |  22 ++
- arch/wasm/include/asm/kw_emu.h      | 284 ++++++++++++++
- arch/wasm/include/asm/kwcpu.h       |  34 ++
- arch/wasm/include/asm/mmu_context.h |  33 ++
- arch/wasm/include/asm/tlbflush.h    |  30 ++
- arch/wasm/kernel/kwemu_stub.c       |  52 +++
- arch/wasm/mm/tlb.c                  | 554 ++++++++++++++++++++++++++++
- 7 files changed, 1009 insertions(+)
+ arch/wasm/include/asm/cacheflush.h  |  22 +
+ arch/wasm/include/asm/kw_emu.h      | 284 ++++++++++++
+ arch/wasm/include/asm/kwcpu.h       |  44 ++
+ arch/wasm/include/asm/mmu_context.h |  31 ++
+ arch/wasm/include/asm/tlbflush.h    |  39 ++
+ arch/wasm/kernel/kwemu_stub.c       |  59 +++
+ arch/wasm/mm/balloon.c              | 117 +++++
+ arch/wasm/mm/tlb.c                  | 674 ++++++++++++++++++++++++++++
+ 8 files changed, 1270 insertions(+)
  create mode 100644 arch/wasm/include/asm/cacheflush.h
  create mode 100644 arch/wasm/include/asm/kw_emu.h
  create mode 100644 arch/wasm/include/asm/kwcpu.h
  create mode 100644 arch/wasm/include/asm/mmu_context.h
  create mode 100644 arch/wasm/include/asm/tlbflush.h
  create mode 100644 arch/wasm/kernel/kwemu_stub.c
+ create mode 100644 arch/wasm/mm/balloon.c
  create mode 100644 arch/wasm/mm/tlb.c
 
 diff --git a/arch/wasm/include/asm/cacheflush.h b/arch/wasm/include/asm/cacheflush.h
@@ -358,7 +360,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,44 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -371,6 +373,8 @@ new file mode 100644
 +#include <linux/smp.h>
 +#include <asm/kw_emu.h>
 +
++struct mm_struct;
++
 +/* Bytes of each CPU's struct kw_cpu: what kw.cache= says, or its default (tlb.c). */
 +extern unsigned long kw_cpu_size;
 +/* A struct kw_cpu from memblock, not initialised; NULL without memory. */
@@ -379,17 +383,25 @@ new file mode 100644
 +void kw_cache_ask(struct kw_cpu *cpu);
 +/* CPU 0's (setup_arch()). */
 +void kw_cpu_alloc_boot(void);
++/* Optional Phase-1 hardware MMU (CAP_HW_MMU, exported by kwemu v8, ABI 9). */
++void kw_set_hw_mmu(struct kw_cpu *cpu, void *perm_ptr, u64 va_limit);
++u32 kw_get_hw_mmu_gran(const struct kw_cpu *cpu);
 +
 +#ifdef CONFIG_SMP
 +/* The other CPUs' come from kw_smp_init_cpus() (smp.c). */
-+extern struct kw_cpu *kw_cpus[NR_CPUS];
++extern struct kw_cpu *kw_cpus[NR_CPUS] __aligned(128);
 +#define wasm_kw_cpu (kw_cpus[raw_smp_processor_id()])
 +#define kw_cpu_of(cpu) (kw_cpus[cpu])
 +/* A secondary CPU sets up its kwemu (tlb.c). */
 +void kw_cpu_start(void);
++/* The mm whose page table this CPU's kwemu currently walks (tlb.c). */
++DECLARE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
++#define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
 +#else
 +extern struct kw_cpu *wasm_kw_cpu;
 +#define kw_cpu_of(cpu) wasm_kw_cpu
++/* The mm whose page table the emulator currently walks (tlb.c). */
++extern struct mm_struct *kw_loaded_mm;
 +#endif
 +
 +#endif /* _ASM_WASM_KWCPU_H */
@@ -397,7 +409,7 @@ diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_con
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/mmu_context.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,31 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_MMU_CONTEXT_H
@@ -415,10 +427,8 @@ new file mode 100644
 +	switch_mm(prev, next, NULL);
 +}
 +
-+#ifdef CONFIG_SMP
 +#define enter_lazy_tlb enter_lazy_tlb
 +void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk);
-+#endif
 +
 +void kw_mm_release(struct mm_struct *mm);
 +
@@ -435,7 +445,7 @@ diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/tlbflush.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_TLBFLUSH_H
@@ -452,6 +462,15 @@ new file mode 100644
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
 +void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 +		     unsigned long end);
++
++/* Software uaccess page-cache invalidation hooks (mm/fault.c). */
++void kw_uaccess_invalidate_local(void);
++void kw_uaccess_invalidate_range(unsigned long start, unsigned long end);
++#ifdef CONFIG_SMP
++void kw_uaccess_invalidate_cpu(int cpu);
++#else
++static inline void kw_uaccess_invalidate_cpu(int cpu) { }
++#endif
 +
 +/* wasm_yield() from task context; SMP: flushes do not wait for it (tlb.c). */
 +#ifdef CONFIG_SMP
@@ -470,7 +489,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwemu_stub.c
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,59 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Placeholder kwemu (include/kw_emu.h) used when building without KWEMU=. */
 +
@@ -518,16 +537,145 @@ new file mode 100644
 +
 +void kw_host_reset(struct kw_cpu *cpu) { }
 +
++void kw_set_hw_mmu(struct kw_cpu *cpu, void *perm_ptr, u64 va_limit) { }
++
++u32 kw_get_hw_mmu_gran(const struct kw_cpu *cpu)
++{
++	return 0;
++}
++
 +u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
 +{
 +	*block = 0;
 +	return 0;
 +}
+diff --git a/arch/wasm/mm/balloon.c b/arch/wasm/mm/balloon.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/mm/balloon.c
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Host physical memory reclamation (balloon / free-page reporting).
++ *
++ * Uses upstream Linux page_reporting (CONFIG_PAGE_REPORTING=y) to report free
++ * buddy blocks >= pageblock_order (256 KiB on arch/wasm with
++ * CONFIG_PAGE_BLOCK_MAX_ORDER=6, an exact multiple of 4 KiB Linux, 16 KiB
++ * macOS, and 64 KiB Windows/Wasm host pages) to the host via
++ * unkernel.wasm_mem_discard(addr, len).
++ *
++ * Also exposes kw_balloon_discard() for kw_cache_lend() (unused kwemu CMA
++ * reserves) and kw_balloon_notify() for WASM_IRQ_DROP_CACHES.
++ */
++
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/page_reporting.h>
++#include <linux/scatterlist.h>
++#include <linux/smp.h>
++#include <asm/wasm.h>
++
++#ifdef CONFIG_SMP
++struct kw_discard_args {
++	u64 addr;
++	u64 len;
++};
++
++static long kw_discard_on_cpu0(void *arg)
++{
++	const struct kw_discard_args *a = arg;
++
++	return wasm_mem_discard(a->addr, a->len);
++}
++#endif
++
++void kw_balloon_discard(phys_addr_t addr, size_t len)
++{
++	if (!len)
++		return;
++#ifdef CONFIG_SMP
++	if (smp_processor_id() != 0) {
++		struct kw_discard_args a = { .addr = (u64)addr, .len = (u64)len };
++
++		kw_host_call(kw_discard_on_cpu0, &a);
++		return;
++	}
++#endif
++	wasm_mem_discard((u64)addr, (u64)len);
++}
++
++#ifdef CONFIG_PAGE_REPORTING
++struct kw_balloon_sg_args {
++	struct scatterlist *sg;
++	unsigned int nents;
++};
++
++static long kw_balloon_report_cpu0(void *arg)
++{
++	const struct kw_balloon_sg_args *a = arg;
++	struct scatterlist *s;
++	unsigned int i;
++
++	for_each_sg(a->sg, s, a->nents, i)
++		wasm_mem_discard((u64)sg_phys(s), (u64)s->length);
++	return 0;
++}
++
++static int kw_balloon_report(struct page_reporting_dev_info *prdev,
++			     struct scatterlist *sg, unsigned int nents)
++{
++	struct kw_balloon_sg_args a = { .sg = sg, .nents = nents };
++
++#ifdef CONFIG_SMP
++	if (smp_processor_id() != 0) {
++		kw_host_call(kw_balloon_report_cpu0, &a);
++		return 0;
++	}
++#endif
++	kw_balloon_report_cpu0(&a);
++	return 0;
++}
++
++static struct page_reporting_dev_info kw_balloon_prdev = {
++	.report = kw_balloon_report,
++	.order = PAGE_REPORTING_ORDER_UNSPECIFIED,
++};
++
++static bool kw_balloon_registered;
++
++void kw_balloon_notify(void)
++{
++	if (kw_balloon_registered)
++		schedule_delayed_work(&kw_balloon_prdev.work, 0);
++}
++
++static int __init kw_balloon_init(void)
++{
++	int err;
++
++	kw_balloon_prdev.order = pageblock_order;
++	err = page_reporting_register(&kw_balloon_prdev);
++	if (err) {
++		pr_warn("kw_balloon: page_reporting_register failed (%d)\n", err);
++		return 0;
++	}
++	kw_balloon_registered = true;
++	pr_info("kw_balloon: free page reporting enabled (order %u, %lu KiB blocks)\n",
++		kw_balloon_prdev.order,
++		(PAGE_SIZE << kw_balloon_prdev.order) >> 10);
++	return 0;
++}
++late_initcall(kw_balloon_init);
++#else
++void kw_balloon_notify(void)
++{
++}
++#endif
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,674 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -547,9 +695,11 @@ new file mode 100644
 + */
 +
 +#include <linux/cma.h>
++#include <linux/gfp.h>
 +#include <linux/init.h>
 +#include <linux/memblock.h>
 +#include <linux/mm.h>
++#include <linux/sizes.h>
 +#include <linux/sched.h>
 +#include <linux/smp.h>
 +#include <linux/workqueue.h>
@@ -563,6 +713,32 @@ new file mode 100644
 +
 +/* 0 until kw_cpu_alloc_boot() when the command line has no kw.cache=. */
 +unsigned long kw_cpu_size;
++
++/*
++ * Optional Phase-1 hardware MMU (CAP_HW_MMU, memory 1 4 GiB aperture).
++ * kw_hw_mmu_gran stays 0 on hosts without CAP_HW_MMU (0 bytes allocated).
++ * When active, kw.va_low=1 (default) places default stacks/mmaps/PIE below
++ * 3.75 GiB while keeping TASK_SIZE at 256 TiB for high-VA soft-TLB fallback.
++ */
++#define KW_HW_PERM_SIZE		(SZ_1M + SZ_4K)
++#define KW_HW_VA_LIMIT		(1ULL << 32)
++
++unsigned int kw_hw_mmu_gran __ro_after_init;
++int kw_va_low = 1;
++static void *kw_hw_perms[NR_CPUS] __ro_after_init;
++
++static int __init kw_va_low_param(char *arg)
++{
++	int v;
++
++	if (!arg || kstrtoint(arg, 10, &v) || (v != 0 && v != 1)) {
++		pr_warn("kw.va_low: ignoring '%s': expected 0 or 1\n", arg ?: "");
++		return 0;
++	}
++	kw_va_low = v;
++	return 0;
++}
++early_param("kw.va_low", kw_va_low_param);
 +
 +/*
 + * kw.cache=MiB: the size of each CPU's struct kw_cpu, from KW_CPU_SIZE to
@@ -607,21 +783,25 @@ new file mode 100644
 +
 +struct kw_cpu *__init kw_cpu_alloc(void)
 +{
-+	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
-+	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
++	/*
++	 * Whole pageblocks of it can be a CMA area (kw_cache_lend()), and each
++	 * CPU's struct kw_cpu is at least 128-byte aligned to avoid false
++	 * sharing across 128 B coherence lines.
++	 */
++	return memblock_alloc_raw(kw_cpu_size,
++				  max_t(size_t, CMA_MIN_ALIGNMENT_BYTES, 128));
 +}
 +
 +#ifdef CONFIG_SMP
-+struct kw_cpu *kw_cpus[NR_CPUS];
++struct kw_cpu *kw_cpus[NR_CPUS] __ro_after_init __aligned(128);
 +
 +/* The mm whose page table this CPU's kwemu walks. */
-+static DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
-+#define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
++DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
 +#else
 +struct kw_cpu *wasm_kw_cpu;
 +
 +/* The mm whose page table the emulator currently walks. */
-+static struct mm_struct *kw_loaded_mm;
++struct mm_struct *kw_loaded_mm;
 +#endif
 +
 +void __init kw_cpu_alloc_boot(void)
@@ -656,7 +836,7 @@ new file mode 100644
 +#define KW_CACHE_RETRY	HZ
 +
 +static struct cma *kw_cache_cma[NR_CPUS] __ro_after_init;
-+static u64 kw_cache_next_try[NR_CPUS];
++static DEFINE_PER_CPU(u64, kw_cache_next_try);
 +static struct cpumask kw_cache_asked;
 +
 +static void kw_cache_take(struct work_struct *work)
@@ -683,9 +863,9 @@ new file mode 100644
 +	int self = smp_processor_id();
 +
 +	cpu->cache_ask = 0;
-+	if (time_before64(get_jiffies_64(), kw_cache_next_try[self]))
++	if (time_before64(get_jiffies_64(), __this_cpu_read(kw_cache_next_try)))
 +		return;
-+	kw_cache_next_try[self] = get_jiffies_64() + KW_CACHE_RETRY;
++	__this_cpu_write(kw_cache_next_try, get_jiffies_64() + KW_CACHE_RETRY);
 +	cpumask_set_cpu(self, &kw_cache_asked);
 +	schedule_work(&kw_cache_work);
 +}
@@ -709,6 +889,8 @@ new file mode 100644
 +		if (cma_init_reserved_mem(base, end - base, pageblock_order, name,
 +					  &kw_cache_cma[cpu]))
 +			pr_warn("kw.cache: no CMA area for CPU%d, which keeps its reserve\n", cpu);
++		else
++			kw_balloon_discard(base, end - base);
 +	}
 +}
 +
@@ -729,6 +911,40 @@ new file mode 100644
 +	cpu->irq_pending = &wasm_host_irqs;
 +	kw_set_pgd(cpu, __pa(swapper_pg_dir));
 +	kw_loaded_mm = &init_mm;
++	{
++		void *perm = alloc_pages_exact(KW_HW_PERM_SIZE,
++					       GFP_KERNEL | __GFP_ZERO);
++
++		if (perm) {
++			kw_set_hw_mmu(cpu, perm, KW_HW_VA_LIMIT);
++			kw_hw_mmu_gran = kw_get_hw_mmu_gran(cpu);
++			if (kw_hw_mmu_gran) {
++				kw_hw_perms[0] = perm;
++				if (kw_va_low)
++					mmap_rnd_bits = min(mmap_rnd_bits, 12);
++				pr_info("kwemu: hardware MMU enabled (granularity %u B, 4 GiB aperture%s)\n",
++					kw_hw_mmu_gran,
++					kw_va_low ? ", low VA" : "");
++#ifdef CONFIG_SMP
++				{
++					int c;
++
++					for_each_possible_cpu(c) {
++						if (c == 0)
++							continue;
++						kw_hw_perms[c] = alloc_pages_exact(
++							KW_HW_PERM_SIZE,
++							GFP_KERNEL | __GFP_ZERO);
++						if (!kw_hw_perms[c])
++							pr_warn("kwemu: no hw_perm buffer for CPU%d\n", c);
++					}
++				}
++#endif
++			} else {
++				free_pages_exact(perm, KW_HW_PERM_SIZE);
++			}
++		}
++	}
 +	return 0;
 +}
 +early_initcall(kw_cpu_setup);
@@ -737,47 +953,45 @@ new file mode 100644
 +/* A secondary CPU sets up its kwemu (smp.c), with the ISA CPU 0 enabled. */
 +void kw_cpu_start(void)
 +{
++	int self = smp_processor_id();
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +
 +	kw_cpu_init(cpu, kw_cpu_size);
-+	cpu->cache_hold = !!kw_cache_cma[smp_processor_id()];
++	cpu->cache_hold = !!kw_cache_cma[self];
 +	kw_set_isa(cpu, kw_isa_enabled());
 +	cpu->phys_base = 0;
-+	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
++	cpu->irq_pending = kw_irq_word_of(self);
 +	kw_set_pgd(cpu, __pa(swapper_pg_dir));
 +	kw_loaded_mm = &init_mm;
++	if (kw_hw_mmu_gran && kw_hw_perms[self])
++		kw_set_hw_mmu(cpu, kw_hw_perms[self], KW_HW_VA_LIMIT);
 +}
 +#endif
 +
-+#ifdef CONFIG_SMP
 +/*
 + * Lazy TLB: running a kthread or idle, a CPU keeps the user mm it had
-+ * (kw_loaded_mm, still in that mm's mm_cpumask) without using it. A flush
-+ * does not wait for such a CPU (an idle one would have to wake its host
-+ * thread): it marks the CPU stale instead, and the CPU flushes when it
-+ * switches back to that mm (as x86 does). The pairing:
-+ *   flusher:          stale = 1; smp_mb(); lazy?  skip : IPI
-+ *   back to the mm:   lazy = 0;  smp_mb(); stale? flush
-+ * so either the flusher sees the CPU in use and waits for it, or the CPU
-+ * sees the mark. A lazy CPU runs no user code and does no uaccess walk
-+ * (its task has no mm; kthread_use_mm() goes through switch_mm()), and
-+ * kwemu walks the table only when it runs user code and caches no table
-+ * entries, so page tables may be freed without its answer as well (x86
-+ * still waits then, for its hardware's speculative walks). Switching to
-+ * another mm drops everything anyway (kw_set_pgd()).
++ * (kw_loaded_mm, still in that mm's mm_cpumask on SMP) without using it.
++ * Full-TLB flushes defer while the CPU is lazy (setting kw_tlb_stale) and
++ * only execute if switching back to the same user mm; switching to a
++ * different user mm drops everything once via kw_set_pgd(), slashing
++ * CAP_HW_MMU memory-1 UNMAP/MAP churn on kworker/kwvsock-rx/io-wq switches.
++ *
++ * On SMP, a remote flusher does not wait for a lazy CPU:
++ *   flusher:          stale = 1; smp_mb(); lazy (acquire)? skip : IPI
++ *   back to the mm:   lazy = 0;  smp_mb(); stale?          flush
++ * A lazy CPU runs no user code and does no uaccess walk (its task has no mm;
++ * kthread_use_mm() goes through switch_mm()), and kwemu walks the table only
++ * when it runs user code and caches no table entries, so page tables may be
++ * freed without its answer as well.
 + */
++#ifdef CONFIG_SMP
 +static DEFINE_PER_CPU(int, kw_tlb_lazy);
 +static DEFINE_PER_CPU(int, kw_tlb_stale);
 +
-+/*
-+ * The callers' smp_mb__after_spinlock() (__schedule(), exit_mm(),
-+ * kthread_unuse_mm()) orders this CPU's user stores before the mark, for
-+ * kw_flush_later().
-+ */
 +void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
 +{
 +	if (mm != &init_mm)
-+		this_cpu_write(kw_tlb_lazy, 1);
++		smp_store_release(this_cpu_ptr(&kw_tlb_lazy), 1);
 +}
 +
 +/*
@@ -803,14 +1017,32 @@ new file mode 100644
 +		if (this_cpu_read(kw_tlb_stale)) {
 +			this_cpu_write(kw_tlb_stale, 0);
 +			kw_flush_tlb_all(wasm_kw_cpu);
++			kw_uaccess_invalidate_local();
 +		}
 +	}
++}
++#else
++static int kw_tlb_lazy;
++static int kw_tlb_stale;
++
++void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
++{
++	if (mm != &init_mm)
++		kw_tlb_lazy = 1;
 +}
 +#endif
 +
 +void switch_mm(struct mm_struct *prev, struct mm_struct *next,
 +	       struct task_struct *task)
 +{
++	/*
++	 * Switching to a kthread (task->mm == NULL) keeps the loaded user mm
++	 * lazily without flushing kwemu/memory-1 unless tearing down to init_mm.
++	 */
++	if (task && !task->mm && next != &init_mm) {
++		enter_lazy_tlb(kw_loaded_mm, task);
++		return;
++	}
 +#ifdef CONFIG_SMP
 +	if (next == kw_loaded_mm) {
 +		if (this_cpu_read(kw_tlb_lazy)) {
@@ -819,6 +1051,7 @@ new file mode 100644
 +			if (this_cpu_read(kw_tlb_stale)) {
 +				this_cpu_write(kw_tlb_stale, 0);
 +				kw_flush_tlb_all(wasm_kw_cpu);
++				kw_uaccess_invalidate_local();
 +			}
 +		}
 +		return;
@@ -826,21 +1059,34 @@ new file mode 100644
 +	/*
 +	 * In the mask and in use before the page table is loaded: a flusher
 +	 * either sees both and waits for this CPU, or changed the table before
-+	 * the smp_mb() (which pairs with those of kw_flush_cpus() and
-+	 * kw_flush_later()), so that this CPU's walks see the change;
-+	 * kw_set_pgd() drops everything older. The previous mm is still
-+	 * referenced (lazy TLB refcount), and nothing of it stays cached here.
++	 * the smp_mb() (which pairs with kw_flush_cpus()), so that this CPU's
++	 * walks see the change; kw_set_pgd() drops everything older. The
++	 * previous mm is still referenced (lazy TLB refcount), and nothing of
++	 * it stays cached here.
 +	 */
 +	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
 +	this_cpu_write(kw_tlb_lazy, 0);
 +	smp_mb();
 +	this_cpu_write(kw_tlb_stale, 0);
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_uaccess_invalidate_local();
 +	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
 +#else
-+	if (next == kw_loaded_mm)
++	if (next == kw_loaded_mm) {
++		if (kw_tlb_lazy) {
++			kw_tlb_lazy = 0;
++			if (kw_tlb_stale) {
++				kw_tlb_stale = 0;
++				kw_flush_tlb_all(wasm_kw_cpu);
++				kw_uaccess_invalidate_local();
++			}
++		}
 +		return;
++	}
++	kw_tlb_lazy = 0;
++	kw_tlb_stale = 0;
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_uaccess_invalidate_local();
 +#endif
 +	kw_loaded_mm = next;
 +}
@@ -857,70 +1103,72 @@ new file mode 100644
 +
 +	if (f->mm && f->mm != kw_loaded_mm)
 +		return;
-+	if (f->end)
++	/*
++	 * Defer whole-mm / global flushes while running a kthread in lazy TLB
++	 * mode: returning to a different user mm drops everything once in
++	 * kw_set_pgd(), avoiding wasted CAP_HW_MMU memory-1 resets.
++	 */
++	if (!f->end && this_cpu_read(kw_tlb_lazy)) {
++		this_cpu_write(kw_tlb_stale, 1);
++		kw_uaccess_invalidate_local();
++		return;
++	}
++	if (f->end) {
 +		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
-+	else
++		kw_uaccess_invalidate_range(f->start, f->end);
++	} else {
 +		kw_flush_tlb_all(wasm_kw_cpu);
-+}
-+
-+/*
-+ * Whether @cpu may flush later instead of answering a flush now: it is in
-+ * lazy TLB mode (above; kw_yield_to_host() too), or its kwemu is inside a
-+ * JIT compile, a few hundred microseconds of host time in which the CPU
-+ * takes no interrupt (kw_emu.h, "Flushes during a JIT compile"). In one, kwemu runs no user
-+ * code and reads no user memory or page table, and at its end, if it sees
-+ * flush_all, it flushes everything (as kw_flush_tlb_all()) before it runs
-+ * user code again. The same pairing as for lazy TLB:
-+ *   flusher:  flush_all = 1; smp_mb();      jit_busy (acquire)?  skip : IPI
-+ *   kwemu:    jit_busy = 0;  full barrier;  flush_all (xchg 0)?  flush
-+ * The acquires pair with kwemu's release store of jit_busy = 1 (and with
-+ * kw_yield_to_host()'s of kw_tlb_lazy, or the barrier before
-+ * enter_lazy_tlb()'s), so the user stores that CPU made before are visible
-+ * here before the caller frees or reuses their pages (as csd_unlock() makes
-+ * them when the CPU answers). A flush of a range becomes a flush of
-+ * everything there.
-+ */
-+static bool kw_flush_later(int cpu)
-+{
-+	struct kw_cpu *k = kw_cpus[cpu];
-+
-+	if (READ_ONCE(per_cpu(kw_tlb_lazy, cpu))) {
-+		WRITE_ONCE(per_cpu(kw_tlb_stale, cpu), 1);
-+		smp_mb();
-+		if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu)))
-+			return true;
++		kw_uaccess_invalidate_local();
 +	}
-+	if (READ_ONCE(k->jit_busy)) {
-+		WRITE_ONCE(k->flush_all, 1);
-+		smp_mb();
-+		if (smp_load_acquire(&k->jit_busy))
-+			return true;
-+	}
-+	return false;
 +}
 +
 +/*
 + * Flush here and on every other CPU in @mask (every online CPU if NULL),
-+ * waiting for those that cannot flush later.
++ * waiting for those that cannot flush later (lazy TLB or inside a JIT compile,
++ * see kw_emu.h "jit_busy / flush_all"). Batches the Dekker smp_mb() across all
++ * candidate CPUs and avoids dirtying remote kw_tlb_stale when already set.
 + */
 +static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
 +{
 +	int self = get_cpu(), cpu;
-+	cpumask_t wait;
++	cpumask_t wait, lazy_chk, jit_chk;
 +
 +	kw_flush_local(f);
 +	/*
 +	 * The caller's page table change before the read of the mask: pairs
 +	 * with switch_mm(), which adds its CPU and then walks the table. The
-+	 * acquire pairs with the removal of a CPU that used the mm before: its
-+	 * user stores are visible here, as in kw_flush_later().
++	 * acquire pairs with the removal of a CPU that used the mm before.
 +	 */
 +	smp_mb();
 +	BUILD_BUG_ON(NR_CPUS > BITS_PER_LONG);
 +	wait.bits[0] = smp_load_acquire(&(mask ?: cpu_online_mask)->bits[0]);
++	__cpumask_clear_cpu(self, &wait);
++	cpumask_clear(&lazy_chk);
++	cpumask_clear(&jit_chk);
 +	for_each_cpu(cpu, &wait) {
-+		if (cpu == self || kw_flush_later(cpu))
-+			__cpumask_clear_cpu(cpu, &wait);
++		struct kw_cpu *k = kw_cpus[cpu];
++
++		if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu))) {
++			if (!READ_ONCE(per_cpu(kw_tlb_stale, cpu)))
++				WRITE_ONCE(per_cpu(kw_tlb_stale, cpu), 1);
++			kw_uaccess_invalidate_cpu(cpu);
++			__cpumask_set_cpu(cpu, &lazy_chk);
++		} else if (READ_ONCE(k->jit_busy)) {
++			WRITE_ONCE(k->flush_all, 1);
++			kw_uaccess_invalidate_cpu(cpu);
++			__cpumask_set_cpu(cpu, &jit_chk);
++		}
++	}
++	if (!cpumask_empty(&lazy_chk) || !cpumask_empty(&jit_chk)) {
++		smp_mb();
++		for_each_cpu(cpu, &lazy_chk) {
++			if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu)))
++				__cpumask_clear_cpu(cpu, &wait);
++		}
++		for_each_cpu(cpu, &jit_chk) {
++			if (smp_load_acquire(&kw_cpus[cpu]->jit_busy))
++				__cpumask_clear_cpu(cpu, &wait);
++		}
 +	}
 +	if (!cpumask_empty(&wait))
 +		smp_call_function_many(&wait, kw_flush_local, f, true);
@@ -976,17 +1224,17 @@ new file mode 100644
 +void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
 +			    unsigned long addr, pte_t *ptep, unsigned int nr)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr,
-+				   addr + (unsigned long)nr * PAGE_SIZE);
++	/*
++	 * kwemu never caches non-present PTEs or narrower permissions
++	 * (separate read/write TLBs and CAP_HW_MMU hw_perm self-upgrade on
++	 * miss). Flushing on permission upgrades tears down CAP_HW_MMU
++	 * memory-1 mappings unnecessarily on every minor fault.
++	 */
 +}
 +
 +void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
 +				     unsigned long addr)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
-+				   (addr & PAGE_MASK) + PAGE_SIZE);
 +}
 +
 +/*
@@ -1009,35 +1257,49 @@ new file mode 100644
 +#else
 +void flush_tlb_all(void)
 +{
++	kw_uaccess_invalidate_local();
++	if (kw_tlb_lazy) {
++		kw_tlb_stale = 1;
++		return;
++	}
 +	kw_flush_tlb_all(wasm_kw_cpu);
 +}
 +
 +void flush_tlb_mm(struct mm_struct *mm)
 +{
-+	if (mm == kw_loaded_mm)
++	if (mm == kw_loaded_mm) {
++		kw_uaccess_invalidate_local();
++		if (kw_tlb_lazy) {
++			kw_tlb_stale = 1;
++			return;
++		}
 +		kw_flush_tlb_all(wasm_kw_cpu);
++	}
 +}
 +
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
++	if (vma->vm_mm == kw_loaded_mm) {
 +		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
 +				   (addr & PAGE_MASK) + PAGE_SIZE);
++		kw_uaccess_invalidate_range(addr & PAGE_MASK,
++					    (addr & PAGE_MASK) + PAGE_SIZE);
++	}
 +}
 +
 +void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 +		     unsigned long end)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
++	if (vma->vm_mm == kw_loaded_mm) {
 +		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		kw_uaccess_invalidate_range(start, end);
++	}
 +}
 +
 +void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
 +			    unsigned long addr, pte_t *ptep, unsigned int nr)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr,
-+				   addr + (unsigned long)nr * PAGE_SIZE);
++	/* See SMP comment above: kwemu never caches narrower permissions. */
 +}
 +#endif
 +
@@ -1068,7 +1330,10 @@ new file mode 100644
 +	int self = get_cpu();
 +
 +	if (mm == kw_loaded_mm) {
++		this_cpu_write(kw_tlb_lazy, 0);
++		this_cpu_write(kw_tlb_stale, 0);
 +		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_uaccess_invalidate_local();
 +		cpumask_clear_cpu(self, mm_cpumask(mm));
 +		kw_loaded_mm = &init_mm;
 +	}
@@ -1077,7 +1342,10 @@ new file mode 100644
 +	put_cpu();
 +#else
 +	if (mm == kw_loaded_mm) {
++		kw_tlb_lazy = 0;
++		kw_tlb_stale = 0;
 +		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_uaccess_invalidate_local();
 +		kw_loaded_mm = &init_mm;
 +	}
 +#endif

@@ -1,0 +1,629 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 11:11:05 +0000
+Subject: [PATCH] 9p: support compound small-file read via P9_TREAD_SMALL
+
+Add the 9P2000.L P9_TREAD_SMALL (82) / P9_RREAD_SMALL (83) stateless compound small-file read RPC and wire it into v9fs_vfs_atomic_open_dotl() and v9fs_file_open() for read-only small regular files (up to 64 KiB).
+
+Replaces the 5-RTT cold sequence (TWALK + TGETATTR + TWALK(clone) + TLOPEN + TREAD + TCLUNK) with a single RPC and zero fid allocation/clunking on close, lazily opening a real fid only if the caller subsequently mmaps or locks the descriptor. When a server returns -EOPNOTSUPP or -ENOSYS, mark small_read_disabled on the session so it is probed at most once per mount and fall back transparently to standard 9P2000.L.
+---
+ fs/9p/v9fs.h              |   1 +
+ fs/9p/v9fs_vfs.h          |  10 ++
+ fs/9p/vfs_addr.c          |   5 +-
+ fs/9p/vfs_file.c          | 210 ++++++++++++++++++++++++++++++++++++++
+ fs/9p/vfs_inode_dotl.c    | 124 +++++++++++++++++++++-
+ include/net/9p/9p.h       |   4 +
+ include/net/9p/client.h   |  15 +++
+ include/trace/events/9p.h |   2 +
+ net/9p/client.c           |  70 +++++++++++++
+ net/9p/protocol.c         |  23 +++++
+ 10 files changed, 459 insertions(+), 5 deletions(-)
+
+diff --git a/fs/9p/v9fs.h b/fs/9p/v9fs.h
+--- a/fs/9p/v9fs.h
++++ b/fs/9p/v9fs.h
+@@ -151,6 +151,7 @@ struct v9fs_session_info {
+ 	struct rw_semaphore rename_sem;
+ 	long session_lock_timeout; /* retry interval for blocking locks */
+ 	bool copy_offload_disabled;
++	bool small_read_disabled;
+ 	struct rcu_head rcu;	/* v9fs_vfs_get_link_dotl() reads ->cache in rcu pathwalk */
+ };
+ 
+diff --git a/fs/9p/v9fs_vfs.h b/fs/9p/v9fs_vfs.h
+--- a/fs/9p/v9fs_vfs.h
++++ b/fs/9p/v9fs_vfs.h
+@@ -45,6 +45,7 @@ extern struct file_system_type v9fs_fs_type;
+ extern const struct address_space_operations v9fs_addr_operations;
+ extern const struct file_operations v9fs_file_operations;
+ extern const struct file_operations v9fs_file_operations_dotl;
++extern const struct file_operations v9fs_small_file_operations_dotl;
+ extern const struct file_operations v9fs_dir_operations;
+ extern const struct file_operations v9fs_dir_operations_dotl;
+ extern const struct dentry_operations v9fs_dentry_operations;
+@@ -99,4 +100,13 @@ static inline bool v9fs_attr_expired(struct inode *inode)
+ 
+ int v9fs_open_to_dotl_flags(int flags);
+ 
++#define V9FS_SMALL_READ_MAX	65536U
++
++struct v9fs_small_file;
++struct v9fs_small_file *v9fs_small_file_alloc(void *data, u32 len);
++void v9fs_small_file_free(struct v9fs_small_file *sf);
++void v9fs_small_file_attach(struct file *file, struct v9fs_small_file *sf);
++struct p9_fid *v9fs_small_file_get_fid(struct file *file);
++int v9fs_small_file_noop_open(struct inode *inode, struct file *file);
++
+ #endif
+diff --git a/fs/9p/vfs_addr.c b/fs/9p/vfs_addr.c
+--- a/fs/9p/vfs_addr.c
++++ b/fs/9p/vfs_addr.c
+@@ -163,7 +163,10 @@ static int v9fs_init_request(struct netfs_io_request *rreq, struct file *file)
+ 			   */
+ 
+ 	if (file) {
+-		fid = file->private_data;
++		if (file->f_op == &v9fs_small_file_operations_dotl)
++			fid = v9fs_small_file_get_fid(file);
++		else
++			fid = file->private_data;
+ 		if (!fid)
+ 			goto no_fid;
+ 		p9_fid_get(fid);
+diff --git a/fs/9p/vfs_file.c b/fs/9p/vfs_file.c
+--- a/fs/9p/vfs_file.c
++++ b/fs/9p/vfs_file.c
+@@ -57,6 +57,59 @@ int v9fs_file_open(struct inode *inode, struct file *file)
+ 		o_append = P9_OAPPEND;
+ 	}
+ 	fid = file->private_data;
++	if (!fid && v9fs_proto_dotl(v9ses) &&
++	    !READ_ONCE(v9ses->small_read_disabled) &&
++	    S_ISREG(inode->i_mode) &&
++	    (file->f_flags & O_ACCMODE) == O_RDONLY &&
++	    !(file->f_flags & (O_CREAT | O_TRUNC | O_DIRECT | O_DIRECTORY |
++			       O_PATH | O_NONBLOCK)) &&
++	    i_size_read(inode) <= V9FS_SMALL_READ_MAX &&
++	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
++		struct dentry *dentry = file_dentry(file);
++		struct p9_fid *dfid = v9fs_parent_fid(dentry);
++
++		if (!IS_ERR(dfid)) {
++			struct name_snapshot name_snap;
++			const unsigned char *wname;
++			struct p9_read_small_res res;
++			u32 max_bytes = min_t(u32, V9FS_SMALL_READ_MAX,
++					      v9ses->clnt->msize > 64 ?
++					      v9ses->clnt->msize - 64 : 0);
++
++			take_dentry_name_snapshot(&name_snap, dentry);
++			wname = name_snap.name.name;
++			err = p9_client_read_small(dfid, 1, &wname,
++						   max_bytes, true, &res);
++			release_dentry_name_snapshot(&name_snap);
++			p9_fid_put(dfid);
++
++			if (err == -EOPNOTSUPP || err == -ENOSYS) {
++				WRITE_ONCE(v9ses->small_read_disabled, true);
++			} else if (!err && S_ISREG(res.mode) &&
++				   res.total_size == res.count) {
++				struct v9fs_small_file *sf;
++
++				sf = v9fs_small_file_alloc(res.data, res.count);
++				if (sf) {
++					struct v9fs_inode *v9inode = V9FS_I(inode);
++
++					spin_lock(&inode->i_lock);
++					netfs_write_remote_i_size(inode,
++								  res.total_size);
++					i_size_write(inode, res.total_size);
++					spin_unlock(&inode->i_lock);
++					inode_set_mtime(inode, res.mtime_sec,
++							res.mtime_nsec);
++					v9inode->qid.version = res.qid.version;
++					v9fs_small_file_attach(file, sf);
++					return 0;
++				}
++				kvfree(res.data);
++			} else {
++				kvfree(res.data);
++			}
++		}
++	}
+ 	if (!fid) {
+ 		fid = v9fs_fid_clone(file_dentry(file));
+ 		if (IS_ERR(fid))
+@@ -539,6 +592,10 @@ static ssize_t __v9fs_file_copy_file_range(struct file *file_in, loff_t pos_in,
+ 	if (inode_in->i_sb != inode_out->i_sb)
+ 		return -EXDEV;
+ 
++	if (file_in->f_op == &v9fs_small_file_operations_dotl ||
++	    file_out->f_op == &v9fs_small_file_operations_dotl)
++		return -EOPNOTSUPP;
++
+ 	if (!v9fs_proto_dotl(v9ses) ||
+ 	    READ_ONCE(v9ses->copy_offload_disabled) ||
+ 	    !src_fid || !dst_fid)
+@@ -630,3 +687,156 @@ const struct file_operations v9fs_file_operations_dotl = {
+ 	.fsync = v9fs_file_fsync_dotl,
+ 	.copy_file_range = v9fs_file_copy_file_range,
+ };
++
++struct v9fs_small_file {
++	struct mutex lock;
++	struct p9_fid *open_fid;
++	void *data;
++	u32 len;
++};
++
++struct v9fs_small_file *v9fs_small_file_alloc(void *data, u32 len)
++{
++	struct v9fs_small_file *sf;
++
++	sf = kzalloc(sizeof(*sf), GFP_KERNEL);
++	if (!sf)
++		return NULL;
++	mutex_init(&sf->lock);
++	sf->data = data;
++	sf->len = len;
++	return sf;
++}
++
++void v9fs_small_file_free(struct v9fs_small_file *sf)
++{
++	if (!sf)
++		return;
++	if (sf->open_fid)
++		p9_fid_put(sf->open_fid);
++	kvfree(sf->data);
++	kfree(sf);
++}
++
++void v9fs_small_file_attach(struct file *file, struct v9fs_small_file *sf)
++{
++	file->private_data = sf;
++	file->f_op = &v9fs_small_file_operations_dotl;
++}
++
++int v9fs_small_file_noop_open(struct inode *inode, struct file *file)
++{
++	return 0;
++}
++
++static struct p9_fid *v9fs_small_file_ensure_fid(struct file *file)
++{
++	struct v9fs_small_file *sf = file->private_data;
++	struct inode *inode = file_inode(file);
++	struct v9fs_session_info *v9ses = v9fs_inode2v9ses(inode);
++	struct p9_fid *fid;
++	int err, omode;
++
++	if (READ_ONCE(sf->open_fid))
++		return sf->open_fid;
++
++	mutex_lock(&sf->lock);
++	if (sf->open_fid) {
++		fid = sf->open_fid;
++		mutex_unlock(&sf->lock);
++		return fid;
++	}
++
++	fid = v9fs_fid_clone(file_dentry(file));
++	if (IS_ERR(fid)) {
++		mutex_unlock(&sf->lock);
++		return fid;
++	}
++	omode = v9fs_open_to_dotl_flags(file->f_flags);
++	err = p9_client_open(fid, omode);
++	if (err < 0) {
++		p9_fid_put(fid);
++		mutex_unlock(&sf->lock);
++		return ERR_PTR(err);
++	}
++	v9fs_fid_add_modes(fid, v9ses->flags, v9ses->cache, file->f_flags);
++	WRITE_ONCE(sf->open_fid, fid);
++	mutex_unlock(&sf->lock);
++	return fid;
++}
++
++struct p9_fid *v9fs_small_file_get_fid(struct file *file)
++{
++	struct p9_fid *fid = v9fs_small_file_ensure_fid(file);
++
++	return IS_ERR(fid) ? NULL : fid;
++}
++
++static ssize_t v9fs_small_file_read_iter(struct kiocb *iocb,
++					 struct iov_iter *to)
++{
++	struct v9fs_small_file *sf = iocb->ki_filp->private_data;
++	loff_t pos = iocb->ki_pos;
++	size_t avail, copied;
++
++	if (pos < 0)
++		return -EINVAL;
++	if (pos >= sf->len)
++		return 0;
++
++	avail = min_t(size_t, iov_iter_count(to), sf->len - (size_t)pos);
++	copied = copy_to_iter((const u8 *)sf->data + pos, avail, to);
++	iocb->ki_pos = pos + copied;
++	file_accessed(iocb->ki_filp);
++	return copied;
++}
++
++static int v9fs_small_file_release(struct inode *inode, struct file *file)
++{
++	struct v9fs_small_file *sf = file->private_data;
++
++	file->private_data = NULL;
++	v9fs_small_file_free(sf);
++	return 0;
++}
++
++static int v9fs_small_file_mmap_prepare(struct vm_area_desc *desc)
++{
++	struct p9_fid *fid = v9fs_small_file_ensure_fid(desc->file);
++
++	if (IS_ERR(fid))
++		return PTR_ERR(fid);
++	return v9fs_file_mmap_prepare(desc);
++}
++
++static int v9fs_small_file_lock_dotl(struct file *filp, int cmd,
++				     struct file_lock *fl)
++{
++	struct p9_fid *fid = v9fs_small_file_ensure_fid(filp);
++
++	if (IS_ERR(fid))
++		return PTR_ERR(fid);
++	return posix_lock_file(filp, fl, NULL);
++}
++
++static ssize_t v9fs_small_file_copy_file_range(struct file *file_in,
++					       loff_t pos_in,
++					       struct file *file_out,
++					       loff_t pos_out,
++					       size_t len, unsigned int flags)
++{
++	if (flags != 0)
++		return -EINVAL;
++	return splice_copy_file_range(file_in, pos_in, file_out, pos_out, len);
++}
++
++const struct file_operations v9fs_small_file_operations_dotl = {
++	.llseek = generic_file_llseek,
++	.read_iter = v9fs_small_file_read_iter,
++	.release = v9fs_small_file_release,
++	.lock = v9fs_small_file_lock_dotl,
++	.mmap_prepare = v9fs_small_file_mmap_prepare,
++	.splice_read = copy_splice_read,
++	.fsync = noop_fsync,
++	.copy_file_range = v9fs_small_file_copy_file_range,
++};
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -128,9 +128,11 @@ static struct inode *v9fs_qid_iget_dotl(struct super_block *sb,
+ 	v9fs_stat2inode_dotl(st, inode, 0);
+ 	v9fs_set_netfs_context(inode);
+ 	v9fs_cache_inode_get_cookie(inode);
+-	retval = v9fs_get_acl(inode, fid);
+-	if (retval)
+-		goto error;
++	if (fid) {
++		retval = v9fs_get_acl(inode, fid);
++		if (retval)
++			goto error;
++	}
+ 
+ 	unlock_new_inode(inode);
+ 	return inode;
+@@ -222,6 +224,106 @@ v9fs_vfs_create_dotl(const struct mnt_idmap *idmap, struct inode *dir,
+ 	return v9fs_vfs_mknod_dotl(idmap, dir, dentry, omode, 0);
+ }
+ 
++static int
++v9fs_try_atomic_read_small_dotl(struct inode *dir, struct dentry *dentry,
++				struct file *file, unsigned int flags)
++{
++	struct v9fs_session_info *v9ses = v9fs_inode2v9ses(dir);
++	struct p9_fid *dfid;
++	const unsigned char *wname;
++	struct p9_read_small_res res;
++	struct p9_stat_dotl st;
++	struct v9fs_small_file *sf;
++	struct inode *inode;
++	struct dentry *res_d, *open_d;
++	u32 max_bytes;
++	int err;
++
++	if (dentry->d_name.len > 255)
++		return -EAGAIN;
++
++	max_bytes = min_t(u32, V9FS_SMALL_READ_MAX,
++			  v9ses->clnt->msize > 64 ?
++			  v9ses->clnt->msize - 64 : 0);
++	if (!max_bytes)
++		return -EAGAIN;
++
++	dfid = v9fs_parent_fid(dentry);
++	if (IS_ERR(dfid))
++		return -EAGAIN;
++
++	wname = dentry->d_name.name;
++	err = p9_client_read_small(dfid, 1, &wname, max_bytes, true, &res);
++	p9_fid_put(dfid);
++
++	if (err == -EOPNOTSUPP || err == -ENOSYS) {
++		WRITE_ONCE(v9ses->small_read_disabled, true);
++		return -EAGAIN;
++	}
++	if (err == -ENOENT) {
++		v9fs_ndentry_refresh_timeout(dentry);
++		d_add(dentry, NULL);
++		return finish_no_open(file, NULL);
++	}
++	if (err < 0 || !S_ISREG(res.mode) || res.total_size != res.count) {
++		kvfree(res.data);
++		return -EAGAIN;
++	}
++
++	sf = v9fs_small_file_alloc(res.data, res.count);
++	if (!sf) {
++		kvfree(res.data);
++		return -EAGAIN;
++	}
++
++	memset(&st, 0, sizeof(st));
++	st.st_result_mask = P9_STATS_BASIC;
++	st.qid = res.qid;
++	st.st_mode = res.mode;
++	st.st_uid = v9ses->dfltuid;
++	st.st_gid = v9ses->dfltgid;
++	st.st_nlink = 1;
++	st.st_size = res.total_size;
++	st.st_blksize = v9ses->clnt->msize > P9_IOHDRSZ ?
++			v9ses->clnt->msize - P9_IOHDRSZ : PAGE_SIZE;
++	st.st_blocks = (res.total_size + 511) >> 9;
++	st.st_atime_sec = res.mtime_sec;
++	st.st_atime_nsec = res.mtime_nsec;
++	st.st_mtime_sec = res.mtime_sec;
++	st.st_mtime_nsec = res.mtime_nsec;
++	st.st_ctime_sec = res.mtime_sec;
++	st.st_ctime_nsec = res.mtime_nsec;
++
++	inode = v9fs_qid_iget_dotl(dir->i_sb, &st.qid, NULL, &st,
++				   !(v9ses->cache & (CACHE_META | CACHE_LOOSE)));
++	if (IS_ERR(inode)) {
++		v9fs_small_file_free(sf);
++		return -EAGAIN;
++	}
++	if (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY)) {
++		iput(inode);
++		v9fs_small_file_free(sf);
++		return -EAGAIN;
++	}
++	v9fs_stat2inode_dotl(&st, inode, 0);
++
++	res_d = d_splice_alias(inode, dentry);
++	if (IS_ERR(res_d)) {
++		v9fs_small_file_free(sf);
++		return PTR_ERR(res_d);
++	}
++	open_d = res_d ?: dentry;
++	err = finish_open(file, open_d, v9fs_small_file_noop_open);
++	if (res_d)
++		dput(res_d);
++	if (err) {
++		v9fs_small_file_free(sf);
++		return err;
++	}
++	v9fs_small_file_attach(file, sf);
++	return 0;
++}
++
+ static int
+ v9fs_vfs_atomic_open_dotl(struct inode *dir, struct dentry *dentry,
+ 			  struct file *file, unsigned int flags, umode_t omode)
+@@ -238,6 +340,19 @@ v9fs_vfs_atomic_open_dotl(struct inode *dir, struct dentry *dentry,
+ 	struct v9fs_session_info *v9ses;
+ 	struct posix_acl *pacl = NULL, *dacl = NULL;
+ 
++	v9ses = v9fs_inode2v9ses(dir);
++
++	if (d_in_lookup(dentry) &&
++	    !(flags & (O_CREAT | O_TRUNC | O_DIRECT | O_DIRECTORY |
++		       O_PATH | O_NONBLOCK)) &&
++	    (flags & O_ACCMODE) == O_RDONLY &&
++	    v9fs_proto_dotl(v9ses) &&
++	    !READ_ONCE(v9ses->small_read_disabled)) {
++		err = v9fs_try_atomic_read_small_dotl(dir, dentry, file, flags);
++		if (err != -EAGAIN)
++			return err;
++	}
++
+ 	if (d_in_lookup(dentry)) {
+ 		struct dentry *res = v9fs_vfs_lookup(dir, dentry, 0);
+ 		if (res || d_really_is_positive(dentry))
+@@ -580,7 +695,8 @@ int v9fs_vfs_setattr_dotl(const struct mnt_idmap *idmap,
+ 		p9attr.mtime_nsec = iattr->ia_mtime.tv_nsec;
+ 	}
+ 
+-	if (iattr->ia_valid & ATTR_FILE) {
++	if ((iattr->ia_valid & ATTR_FILE) &&
++	    iattr->ia_file->f_op != &v9fs_small_file_operations_dotl) {
+ 		fid = iattr->ia_file->private_data;
+ 		WARN_ON(!fid);
+ 	}
+diff --git a/include/net/9p/9p.h b/include/net/9p/9p.h
+--- a/include/net/9p/9p.h
++++ b/include/net/9p/9p.h
+@@ -102,6 +102,8 @@ void _p9_debug(enum p9_debug_flags level, const char *func,
+  * @P9_RUNLINKAT: unlink response (9P2000.L)
+  * @P9_TCOPY_FILE_RANGE: server-side byte-range copy request (9P2000.L)
+  * @P9_RCOPY_FILE_RANGE: server-side byte-range copy response (9P2000.L)
++ * @P9_TREAD_SMALL: compound stateless small-file read request (9P2000.L)
++ * @P9_RREAD_SMALL: compound stateless small-file read response (9P2000.L)
+  * @P9_TMKDIR: create a directory request (9P2000.L)
+  * @P9_RMKDIR: create a directory response (9P2000.L)
+  * @P9_TVERSION: negotiate protocol version and message size
+@@ -185,6 +187,8 @@ enum p9_msg_t {
+ 	P9_RUNLINKAT,
+ 	P9_TCOPY_FILE_RANGE = 80,
+ 	P9_RCOPY_FILE_RANGE,
++	P9_TREAD_SMALL = 82,
++	P9_RREAD_SMALL,
+ 	P9_TVERSION = 100,
+ 	P9_RVERSION,
+ 	P9_TAUTH = 102,
+diff --git a/include/net/9p/client.h b/include/net/9p/client.h
+--- a/include/net/9p/client.h
++++ b/include/net/9p/client.h
+@@ -411,6 +411,21 @@ ssize_t p9_client_copy_file_range(struct p9_fid *src, u64 src_off,
+ 				  u64 len, u32 flags,
+ 				  struct p9_qid *dst_qid);
+ 
++struct p9_read_small_res {
++	u64 total_size;
++	u32 mode;
++	u64 mtime_sec;
++	u64 mtime_nsec;
++	struct p9_qid qid;
++	u32 count;
++	void *data;
++};
++
++int p9_client_read_small(struct p9_fid *dfid, u16 nwname,
++			 const unsigned char * const *wnames,
++			 u32 max_bytes, bool complete_only,
++			 struct p9_read_small_res *res);
++
+ int p9_client_init(void);
+ void p9_client_exit(void);
+ 
+diff --git a/include/trace/events/9p.h b/include/trace/events/9p.h
+--- a/include/trace/events/9p.h
++++ b/include/trace/events/9p.h
+@@ -50,6 +50,8 @@
+ 		EM( P9_RUNLINKAT,	"P9_RUNLINKAT" )		\
+ 		EM( P9_TCOPY_FILE_RANGE,"P9_TCOPY_FILE_RANGE" )		\
+ 		EM( P9_RCOPY_FILE_RANGE,"P9_RCOPY_FILE_RANGE" )		\
++		EM( P9_TREAD_SMALL,	"P9_TREAD_SMALL" )		\
++		EM( P9_RREAD_SMALL,	"P9_RREAD_SMALL" )		\
+ 		EM( P9_TVERSION,	"P9_TVERSION" )			\
+ 		EM( P9_RVERSION,	"P9_RVERSION" )			\
+ 		EM( P9_TAUTH,		"P9_TAUTH" )			\
+diff --git a/net/9p/client.c b/net/9p/client.c
+--- a/net/9p/client.c
++++ b/net/9p/client.c
+@@ -2300,6 +2300,76 @@ ssize_t p9_client_copy_file_range(struct p9_fid *src, u64 src_off,
+ }
+ EXPORT_SYMBOL(p9_client_copy_file_range);
+ 
++#define P9_READ_SMALL_HDR_RESERVE	64U
++
++int p9_client_read_small(struct p9_fid *dfid, u16 nwname,
++			 const unsigned char * const *wnames,
++			 u32 max_bytes, bool complete_only,
++			 struct p9_read_small_res *res)
++{
++	struct p9_client *clnt = dfid->clnt;
++	struct p9_req_t *req;
++	void *datap = NULL;
++	u32 count = 0;
++	u32 limit;
++	int err;
++
++	memset(res, 0, sizeof(*res));
++
++	if (!p9_is_proto_dotl(clnt))
++		return -EOPNOTSUPP;
++	if (nwname > 64)
++		return -EINVAL;
++
++	limit = clnt->msize > P9_READ_SMALL_HDR_RESERVE ?
++		clnt->msize - P9_READ_SMALL_HDR_RESERVE : 0;
++	if (max_bytes > limit)
++		max_bytes = limit;
++
++	p9_debug(P9_DEBUG_9P,
++		 ">>> TREAD_SMALL dfid %d nwname %u max_bytes %u\n",
++		 dfid->fid, nwname, max_bytes);
++
++	req = p9_client_rpc(clnt, P9_TREAD_SMALL, "dTd",
++			    dfid->fid, nwname, wnames, max_bytes);
++	if (IS_ERR(req))
++		return PTR_ERR(req);
++
++	err = p9pdu_readf(&req->rc, clnt->proto_version, "qdqqQD",
++			  &res->total_size, &res->mode,
++			  &res->mtime_sec, &res->mtime_nsec,
++			  &res->qid, &count, &datap);
++	if (err) {
++		trace_9p_protocol_dump(clnt, &req->rc);
++		p9_req_put(clnt, req);
++		return err;
++	}
++
++	if (count > max_bytes) {
++		p9_req_put(clnt, req);
++		return -EIO;
++	}
++
++	res->count = count;
++	if (count > 0 &&
++	    (!complete_only ||
++	     (S_ISREG(res->mode) && res->total_size == count))) {
++		res->data = kvmalloc(count, GFP_KERNEL);
++		if (!res->data) {
++			p9_req_put(clnt, req);
++			return -ENOMEM;
++		}
++		memcpy(res->data, datap, count);
++	}
++
++	p9_debug(P9_DEBUG_9P,
++		 "<<< RREAD_SMALL total %llu count %u mode 0%o\n",
++		 (unsigned long long)res->total_size, res->count, res->mode);
++	p9_req_put(clnt, req);
++	return 0;
++}
++EXPORT_SYMBOL(p9_client_read_small);
++
+ int __init p9_client_init(void)
+ {
+ 	p9_req_cache = KMEM_CACHE(p9_req_t, SLAB_TYPESAFE_BY_RCU);
+diff --git a/net/9p/protocol.c b/net/9p/protocol.c
+--- a/net/9p/protocol.c
++++ b/net/9p/protocol.c
+@@ -98,6 +98,29 @@ size_t p9_msg_buf_size(struct p9_client *c, enum p9_msg_t type,
+ 			/* nwqid[2] nwqid*(wqid[13]) */
+ 			return max_t(size_t, hdr + 2 + nwname * 13, err_size);
+ 		}
++	case P9_TREAD_SMALL:
++		BUG_ON(strcmp("dTd", fmt));
++		va_arg(ap, int32_t);
++		{
++			uint i, nwname = va_arg(ap, int);
++			size_t wname_all;
++			const char **wnames = va_arg(ap, const char **);
++
++			for (i = 0, wname_all = 0; i < nwname; ++i)
++				wname_all += P9_STRLEN(wnames[i]);
++			/* dfid[4] nwname[2] nwname*(wname[s]) max_bytes[4] */
++			return hdr + 4 + 2 + wname_all + 4;
++		}
++	case P9_RREAD_SMALL:
++		BUG_ON(strcmp("dTd", fmt));
++		va_arg(ap, int32_t);
++		va_arg(ap, int);
++		va_arg(ap, const char **);
++		{
++			const u32 max_bytes = va_arg(ap, u32);
++			/* total_size[8] mode[4] mtime_sec[8] mtime_nsec[8] qid[13] count[4] data[count] */
++			return max_t(size_t, hdr + 45 + (size_t)max_bytes, err_size);
++		}
+ 	case P9_TCREATE:
+ 		BUG_ON(strcmp("dsdb?s", fmt));
+ 		va_arg(ap, int32_t);

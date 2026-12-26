@@ -23,10 +23,10 @@ CPU 0 instead of looking.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- drivers/net/Kconfig  |   8 ++
+ drivers/net/Kconfig  |   8 +
  drivers/net/Makefile |   1 +
- drivers/net/kwnet.c  | 248 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 257 insertions(+)
+ drivers/net/kwnet.c  | 358 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 367 insertions(+)
  create mode 100644 drivers/net/kwnet.c
 
 diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
@@ -62,7 +62,7 @@ diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/kwnet.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,358 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnet: Ethernet device backed by the JavaScript host (unkernel).
@@ -85,9 +85,11 @@ new file mode 100644
 +#include <linux/etherdevice.h>
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
++#include <net/ip.h>
 +#include <linux/module.h>
 +#include <linux/netdevice.h>
 +#include <linux/skbuff.h>
++#include <linux/tcp.h>
 +#include <linux/workqueue.h>
 +#include <asm/irq.h>
 +#include <asm/wasm.h>
@@ -106,7 +108,10 @@ new file mode 100644
 +long wasm_driver_net_recv(void *buf, size_t max)
 +	__unkernel_import(wasm_driver_net_recv);
 +
-+#define KWNET_MAX_FRAME	(ETH_HLEN + 65535)
++#define KWNET_MAX_FRAME		(ETH_HLEN + 65535)
++#define KWNET_CAP_ETHERTYPE	0x88B5
++#define KWNET_CAP_F_RX_GRO	BIT(0)
++#define KWNET_RX_GRO_MAX_PAYLOAD 65480U
 +
 +static unsigned int mtu = ETH_DATA_LEN;
 +module_param(mtu, uint, 0444);
@@ -122,6 +127,52 @@ new file mode 100644
 +#endif
 +};
 +
++/*
++ * Annotate a host-coalesced >MTU TCP/IPv4 RX superframe with GSO metadata so
++ * Linux TCP receives exact segment accounting (gso_size / gso_segs) and
++ * skips redundant guest GRO re-hashing. Standard <=MTU frames bypass this
++ * path completely.
++ */
++static bool kwnet_rx_gro_setup(struct sk_buff *skb, struct net_device *dev)
++{
++	const struct iphdr *iph;
++	const struct tcphdr *th;
++	unsigned int ihl, thlen, tot_len, payload_len, mss;
++
++	if (skb->len < sizeof(*iph))
++		return false;
++	iph = (const struct iphdr *)skb->data;
++	ihl = iph->ihl * 4;
++	if (iph->version != 4 || ihl < sizeof(*iph) ||
++	    iph->protocol != IPPROTO_TCP)
++		return false;
++	if (iph->frag_off & htons(IP_MF | IP_OFFSET))
++		return false;
++	if (skb->len < ihl + sizeof(*th))
++		return false;
++
++	th = (const struct tcphdr *)(skb->data + ihl);
++	thlen = th->doff * 4;
++	if (thlen < sizeof(*th))
++		return false;
++
++	tot_len = ntohs(iph->tot_len);
++	if (tot_len < ihl + thlen || tot_len > skb->len)
++		return false;
++
++	payload_len = tot_len - ihl - thlen;
++	if (dev->mtu <= ihl + thlen)
++		return false;
++	mss = dev->mtu - ihl - thlen;
++	if (payload_len <= mss || mss < 64)
++		return false;
++
++	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
++	skb_shinfo(skb)->gso_size = mss;
++	skb_shinfo(skb)->gso_segs = DIV_ROUND_UP(payload_len, mss);
++	return true;
++}
++
 +static int kwnet_poll(struct napi_struct *napi, int budget)
 +{
 +	struct kwnet *priv = container_of(napi, struct kwnet, napi);
@@ -134,6 +185,11 @@ new file mode 100644
 +
 +		if (len <= 0)
 +			break;
++		if (unlikely(len > KWNET_MAX_FRAME)) {
++			wasm_driver_net_recv(NULL, 0);	/* drop oversized */
++			dev->stats.rx_dropped++;
++			continue;
++		}
 +		skb = napi_alloc_skb(napi, len);
 +		if (!skb) {
 +			wasm_driver_net_recv(NULL, 0);	/* drop it */
@@ -145,7 +201,13 @@ new file mode 100644
 +		skb->ip_summed = CHECKSUM_UNNECESSARY;
 +		dev->stats.rx_packets++;
 +		dev->stats.rx_bytes += len;
-+		napi_gro_receive(napi, skb);
++		if (unlikely(len > dev->mtu + ETH_HLEN &&
++			     skb->protocol == htons(ETH_P_IP) &&
++			     (dev->features & NETIF_F_GRO)) &&
++		    kwnet_rx_gro_setup(skb, dev))
++			netif_receive_skb(skb);
++		else
++			napi_gro_receive(napi, skb);
 +		done++;
 +	}
 +
@@ -178,8 +240,10 @@ new file mode 100644
 +		data = priv->bounce;
 +	}
 +	wasm_driver_net_send(data, skb->len);
-+	dev->stats.tx_packets++;
-+	dev->stats.tx_bytes += skb->len;
++	if (likely(skb->protocol != htons(KWNET_CAP_ETHERTYPE))) {
++		dev->stats.tx_packets++;
++		dev->stats.tx_bytes += skb->len;
++	}
 +out:
 +	dev_consume_skb_any(skb);
 +}
@@ -213,6 +277,48 @@ new file mode 100644
 +	return NETDEV_TX_OK;
 +}
 +
++/*
++ * Advertise guest RX GRO capability to hosts that understand EtherType 0x88B5
++ * ("KWNF" v1); older hosts (js/core/net.ts) silently ignore unknown EtherTypes.
++ */
++static void kwnet_announce_caps(struct net_device *dev,
++				netdev_features_t features)
++{
++	struct sk_buff *skb;
++	u8 *p;
++	u8 flags = (features & NETIF_F_GRO) ? KWNET_CAP_F_RX_GRO : 0;
++
++	skb = netdev_alloc_skb(dev, ETH_HLEN + 8);
++	if (!skb)
++		return;
++	p = skb_put(skb, ETH_HLEN + 8);
++	memset(p, 0xff, ETH_ALEN);
++	memcpy(p + ETH_ALEN, dev->dev_addr, ETH_ALEN);
++	p[12] = KWNET_CAP_ETHERTYPE >> 8;
++	p[13] = KWNET_CAP_ETHERTYPE & 0xff;
++	p[14] = 'K';
++	p[15] = 'W';
++	p[16] = 'N';
++	p[17] = 'F';
++	p[18] = 1;
++	p[19] = flags;
++	p[20] = KWNET_RX_GRO_MAX_PAYLOAD >> 8;
++	p[21] = KWNET_RX_GRO_MAX_PAYLOAD & 0xff;
++	skb->protocol = htons(KWNET_CAP_ETHERTYPE);
++
++	local_bh_disable();
++	kwnet_xmit(skb, dev);
++	local_bh_enable();
++}
++
++static int kwnet_set_features(struct net_device *dev,
++			      netdev_features_t features)
++{
++	if (((features ^ dev->features) & NETIF_F_GRO) && netif_running(dev))
++		kwnet_announce_caps(dev, features);
++	return 0;
++}
++
 +static int kwnet_open(struct net_device *dev)
 +{
 +	struct kwnet *priv = netdev_priv(dev);
@@ -220,6 +326,7 @@ new file mode 100644
 +	napi_enable(&priv->napi);
 +	netif_carrier_on(dev);
 +	netif_start_queue(dev);
++	kwnet_announce_caps(dev, dev->features);
 +	/* Frames may have been queued while the device was down. */
 +#ifdef CONFIG_SMP
 +	kw_irq_raise(0, BIT(WASM_IRQ_NET));	/* CPU 0 looks */
@@ -248,6 +355,7 @@ new file mode 100644
 +	.ndo_open		= kwnet_open,
 +	.ndo_stop		= kwnet_stop,
 +	.ndo_start_xmit		= kwnet_xmit,
++	.ndo_set_features	= kwnet_set_features,
 +	.ndo_set_mac_address	= eth_mac_addr,
 +	.ndo_validate_addr	= eth_validate_addr,
 +};
@@ -276,8 +384,10 @@ new file mode 100644
 +	}
 +
 +	dev->netdev_ops = &kwnet_ops;
-+	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
++	dev->hw_features = NETIF_F_TSO | NETIF_F_GSO | NETIF_F_SG |
++			   NETIF_F_HW_CSUM | NETIF_F_GRO;
 +	dev->features = dev->hw_features | NETIF_F_RXCSUM;
++	netif_set_tso_max_size(dev, 65535);
 +	dev->max_mtu = 65535 - ETH_HLEN - 4;
 +	dev->mtu = clamp_t(unsigned int, mtu, ETH_MIN_MTU, dev->max_mtu);
 +	if (is_valid_ether_addr(mac))

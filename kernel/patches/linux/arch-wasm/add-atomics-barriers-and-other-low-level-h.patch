@@ -19,17 +19,18 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/asm.h              |  44 +++++++++
  arch/wasm/include/asm/atomic.h           |  86 ++++++++++++++++++
  arch/wasm/include/asm/barrier.h          |  78 ++++++++++++++++
- arch/wasm/include/asm/cache.h            |  12 +++
+ arch/wasm/include/asm/cache.h            |  18 ++++
  arch/wasm/include/asm/cmpxchg.h          | 111 +++++++++++++++++++++++
  arch/wasm/include/asm/delay.h            |  30 ++++++
  arch/wasm/include/asm/io.h               |  23 +++++
  arch/wasm/include/asm/linkage.h          |  15 +++
  arch/wasm/include/asm/string.h           |  30 ++++++
+ arch/wasm/include/asm/word-at-a-time.h   |  31 +++++++
  arch/wasm/include/uapi/asm/bitsperlong.h |  14 +++
  arch/wasm/include/uapi/asm/byteorder.h   |  12 +++
  arch/wasm/lib/delay.c                    |  20 ++++
  arch/wasm/lib/multi3.c                   |  25 +++++
- 13 files changed, 500 insertions(+)
+ 14 files changed, 537 insertions(+)
  create mode 100644 arch/wasm/include/asm/asm.h
  create mode 100644 arch/wasm/include/asm/atomic.h
  create mode 100644 arch/wasm/include/asm/barrier.h
@@ -39,6 +40,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/io.h
  create mode 100644 arch/wasm/include/asm/linkage.h
  create mode 100644 arch/wasm/include/asm/string.h
+ create mode 100644 arch/wasm/include/asm/word-at-a-time.h
  create mode 100644 arch/wasm/include/uapi/asm/bitsperlong.h
  create mode 100644 arch/wasm/include/uapi/asm/byteorder.h
  create mode 100644 arch/wasm/lib/delay.c
@@ -271,16 +273,22 @@ diff --git a/arch/wasm/include/asm/cache.h b/arch/wasm/include/asm/cache.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/cache.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,18 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_CACHE_H
 +#define _ASM_WASM_CACHE_H
 +
 +/*
-+ * Most architectures executing Wasm code have a cache line size of 64 bytes.
++ * Align SMP hot per-CPU and cacheline-aligned structures to 128 bytes to
++ * prevent cross-core false sharing on 128-byte coherence lines (Apple Silicon),
++ * while keeping 64 bytes on UP.
 + */
++#ifdef CONFIG_SMP
++#define L1_CACHE_SHIFT		(7)
++#else
 +#define L1_CACHE_SHIFT		(6)
++#endif
 +#define L1_CACHE_BYTES		(1 << L1_CACHE_SHIFT)
 +
 +#endif /* _ASM_WASM_CACHE_H */
@@ -518,6 +526,42 @@ new file mode 100644
 +}
 +
 +#endif /* _ASM_WASM_STRING_H */
+diff --git a/arch/wasm/include/asm/word-at-a-time.h b/arch/wasm/include/asm/word-at-a-time.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/word-at-a-time.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_WORD_AT_A_TIME_H
++#define _ASM_WASM_WORD_AT_A_TIME_H
++
++#include <asm-generic/word-at-a-time.h>
++
++#ifdef CONFIG_DCACHE_WORD_ACCESS
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <asm/page.h>
++
++/*
++ * Kernel memory is a flat direct-mapped Wasm linear memory [0, memory_end).
++ * An unaligned 64-bit load never faults unless it would cross memory_end.
++ */
++static inline unsigned long load_unaligned_zeropad(const void *addr)
++{
++	unsigned long p = (unsigned long)addr;
++	unsigned long ret = 0;
++
++	if (likely(p + sizeof(unsigned long) <= memory_end))
++		return get_unaligned((const unsigned long *)addr);
++
++	if (p < memory_end)
++		memcpy(&ret, addr, memory_end - p);
++	return ret;
++}
++#endif /* CONFIG_DCACHE_WORD_ACCESS */
++
++#endif /* _ASM_WASM_WORD_AT_A_TIME_H */
 diff --git a/arch/wasm/include/uapi/asm/bitsperlong.h b/arch/wasm/include/uapi/asm/bitsperlong.h
 new file mode 100644
 --- /dev/null

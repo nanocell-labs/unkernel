@@ -1,0 +1,933 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 14:45:58 +0000
+Subject: [PATCH] arch/wasm: enable SMP multi-queue device IRQ routing across
+ vCPUs
+
+Allow kwnet, kwblk, kwvsock, and shared-memory io_ring host IRQs to be delivered concurrently on any online vCPU kw_irq_words[cpu] when the host advertises KWACCEL_CAP_SMP_IRQ_ROUTING (1 << 21), preserving 100% CPU-0 legacy routing when absent (0 new Wasm imports).
+
+Publishes the 80-byte struct kw_smp_irq_table (KWACCEL_OP_SMP_IRQ_TABLE = 0x53) with each vCPU 128-byte-aligned IRQ word address at boot and snapshot restore; adds concurrent wasm_handle_multiqueue_irq() and .irq_set_affinity in arch/wasm/kernel/irq.c so simultaneous multi-vCPU delivery never drops in-progress IRQs; adds spinlock synchronization and per-vCPU NAPI / multi-queue blk-mq / unbound vsock workers in kwnet, kwblk, and kwvsock.
+---
+ arch/wasm/include/asm/kw_host_ext.h |  41 ++++
+ arch/wasm/kernel/host_ext.c         |  46 +++++
+ arch/wasm/kernel/irq.c              |  59 +++++-
+ drivers/block/kwblk.c               |  80 ++++++--
+ drivers/net/kwnet.c                 | 283 ++++++++++++++++++++--------
+ net/vmw_vsock/kwvsock.c             |   8 +-
+ 6 files changed, 412 insertions(+), 105 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kw_host_ext.h b/arch/wasm/include/asm/kw_host_ext.h
+--- a/arch/wasm/include/asm/kw_host_ext.h
++++ b/arch/wasm/include/asm/kw_host_ext.h
+@@ -24,6 +24,9 @@ struct mm_struct;
+ #define KWACCEL_CAP_ELF_BUILDID		(1ULL << 17)	/* execve/mmap ELF Build-ID notify */
+ #define KWACCEL_CAP_DAX_RO		(1ULL << 18)	/* zero-double-cache DAX RO window */
+ #define KWACCEL_CAP_MM_ORACLE		(1ULL << 19)	/* VMA/MM oracle state updates */
++#define KWACCEL_CAP_SMP_MIGRATE		(1ULL << 20)	/* Send cross-vCPU TaskFiber resume */
++#define KWACCEL_CAP_SMP_IRQ_ROUTING	(1ULL << 21)	/* Multi-vCPU device IRQ delivery */
++#define KWACCEL_CAP_ASID_MMU		(1ULL << 22)	/* Multi-ASID switch_mm + coalesced MMU */
+ 
+ /* Shared-memory io_ring control opcodes (multiplexed over wasm_driver_accel_op). */
+ #define KWACCEL_OP_IORING_REGISTER	0x40U
+@@ -37,6 +40,9 @@ struct mm_struct;
+ /* Kernel-informed VMA/MM oracle update opcode (64-byte payload). */
+ #define KWACCEL_OP_MM_ORACLE_UPDATE	0x52U
+ 
++/* SMP multi-queue per-vCPU IRQ word table publication (80-byte payload). */
++#define KWACCEL_OP_SMP_IRQ_TABLE	0x53U
++
+ /* Zero-double-cache DAX RO control opcodes. */
+ #define KWACCEL_OP_DAX_INFO		0x60U
+ #define KWACCEL_OP_DAX_BIND_BLK		0x61U
+@@ -221,4 +227,39 @@ void kw_mm_oracle_on_vma_change(struct mm_struct *mm);
+ void kw_mm_oracle_sync_slow(struct mm_struct *mm);
+ void kw_mm_oracle_mm_exit(struct mm_struct *mm);
+ 
++/*
++ * 80-byte per-vCPU IRQ word table published via KWACCEL_OP_SMP_IRQ_TABLE
++ * when the host advertises KWACCEL_CAP_SMP_IRQ_ROUTING. Byte-for-byte mirror
++ * of kernel/tools/smp-opt/KW_SMP_OPT_ABI.h and nanocell-os kernel_wait.rs.
++ */
++#define KW_SMP_IRQ_TABLE_MAGIC		0x4B574951U	/* "KWIQ" */
++#define KW_SMP_IRQ_TABLE_VERSION	1U
++#define KW_SMP_IRQ_MAX_CPUS		16U
++#define KW_SMP_IRQ_F_PERCPU_NAPI	(1U << 0)
++#define KW_SMP_IRQ_F_ANY_CPU_IORING	(1U << 1)
++
++struct kw_smp_irq_table {
++	u32 magic;
++	u16 version;
++	u16 nr_cpus;
++	u32 routable_irq_mask;
++	u32 flags;
++	u32 irq_word_addr[KW_SMP_IRQ_MAX_CPUS];
++};
++
++static_assert(sizeof(struct kw_smp_irq_table) == 80);
++static_assert(offsetof(struct kw_smp_irq_table, magic) == 0);
++static_assert(offsetof(struct kw_smp_irq_table, version) == 4);
++static_assert(offsetof(struct kw_smp_irq_table, nr_cpus) == 6);
++static_assert(offsetof(struct kw_smp_irq_table, routable_irq_mask) == 8);
++static_assert(offsetof(struct kw_smp_irq_table, flags) == 12);
++static_assert(offsetof(struct kw_smp_irq_table, irq_word_addr) == 16);
++
++static __always_inline bool kw_smp_irq_routing_enabled(void)
++{
++	return IS_ENABLED(CONFIG_SMP) &&
++	       kw_host_ext_has_cap(KWACCEL_CAP_SMP_IRQ_ROUTING);
++}
++void kw_smp_irq_publish_table(void);
++
+ #endif /* _ASM_WASM_KW_HOST_EXT_H */
+diff --git a/arch/wasm/kernel/host_ext.c b/arch/wasm/kernel/host_ext.c
+--- a/arch/wasm/kernel/host_ext.c
++++ b/arch/wasm/kernel/host_ext.c
+@@ -30,6 +30,7 @@
+ #include <linux/rcupdate.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <asm/irq.h>
+ #include <asm/kw_host_ext.h>
+ #include <asm/page.h>
+ #include <asm/wasm.h>
+@@ -125,6 +126,7 @@ static int kw_host_ext_restored(struct notifier_block *nb,
+ {
+ 	WRITE_ONCE(kw_host_ext_cap_mask, kw_host_ext_probe_caps());
+ 	WRITE_ONCE(kw_mm_oracle_epoch, READ_ONCE(kw_mm_oracle_epoch) + 1U);
++	kw_smp_irq_publish_table();
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -136,6 +138,14 @@ static struct notifier_block kw_host_ext_restore_nb = {
+ static int __init kw_host_ext_init(void)
+ {
+ 	kw_park_register_restore_notifier(&kw_host_ext_restore_nb);
++	kw_smp_irq_publish_table();
++	return 0;
++}
++subsys_initcall(kw_host_ext_init);
++#else
++static int __init kw_host_ext_init(void)
++{
++	kw_smp_irq_publish_table();
+ 	return 0;
+ }
+ subsys_initcall(kw_host_ext_init);
+@@ -877,3 +887,39 @@ void kw_mm_oracle_mm_exit(struct mm_struct *mm)
+ 	st.seq = (u32)atomic_inc_return(&mm->context.oracle_seq);
+ 	kw_mm_oracle_send(&st);
+ }
++
++/* --------------------------------------------------------------------------
++ * SMP Multi-Queue Device IRQ Word Table Publication (KWACCEL_CAP_SMP_IRQ_ROUTING)
++ * -------------------------------------------------------------------------- */
++
++void kw_smp_irq_publish_table(void)
++{
++#ifdef CONFIG_SMP
++	struct kw_smp_irq_table tbl;
++	struct kw_host_ext_desc d;
++	unsigned int cpu, n;
++
++	if (!kw_smp_irq_routing_enabled())
++		return;
++
++	memset(&tbl, 0, sizeof(tbl));
++	n = min_t(unsigned int, num_possible_cpus(), KW_SMP_IRQ_MAX_CPUS);
++	tbl.magic = KW_SMP_IRQ_TABLE_MAGIC;
++	tbl.version = KW_SMP_IRQ_TABLE_VERSION;
++	tbl.nr_cpus = (u16)n;
++	tbl.routable_irq_mask = BIT(WASM_IRQ_NET) | BIT(WASM_IRQ_BLOCK) |
++				BIT(WASM_IRQ_VSOCK) | BIT(WASM_IRQ_IO_RING);
++	tbl.flags = KW_SMP_IRQ_F_PERCPU_NAPI | KW_SMP_IRQ_F_ANY_CPU_IORING;
++	for (cpu = 0; cpu < n; cpu++)
++		tbl.irq_word_addr[cpu] = (u32)(unsigned long)kw_irq_word_of((int)cpu);
++
++	memset(&d, 0, sizeof(d));
++	d.abi_version = KW_HOST_EXT_ABI_VERSION;
++	d.opcode = KWACCEL_OP_SMP_IRQ_TABLE;
++	d.in_sg_addr = (u64)(unsigned long)&tbl;
++	d.in_len = sizeof(tbl);
++	if (wasm_driver_accel_op(&d) == 0)
++		pr_info("kw_host_ext: published SMP IRQ table (%u vCPUs, mask %#x)\n",
++			n, tbl.routable_irq_mask);
++#endif
++}
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -19,6 +19,7 @@
+ #include <linux/export.h>
+ #include <linux/moduleparam.h>
+ #include <asm/irq.h>
++#include <asm/kw_host_ext.h>
+ #include <asm/irq_regs.h>
+ #include <asm/kwprof.h>
+ #include <asm/park.h>
+@@ -93,10 +94,58 @@ static void wasm_irq_noop(struct irq_data *data)
+  * irq_desc; request_irq() and enable_irq() then call this to raise it
+  * again, on CPU 0 where the host's bits are taken, so it is not lost.
+  */
++#ifdef CONFIG_SMP
++static bool wasm_irq_is_multiqueue(unsigned int irq)
++{
++	return irq == WASM_IRQ_NET || irq == WASM_IRQ_BLOCK ||
++	       irq == WASM_IRQ_VSOCK || irq == WASM_IRQ_IO_RING;
++}
++
++static int wasm_irq_set_affinity(struct irq_data *data,
++				 const struct cpumask *dest, bool force)
++{
++	int cpu;
++
++	if (!wasm_irq_is_multiqueue(data->irq) || !kw_smp_irq_routing_enabled())
++		return -EINVAL;
++	cpu = cpumask_first_and(dest, cpu_online_mask);
++	if (cpu >= nr_cpu_ids)
++		return -EINVAL;
++	irq_data_update_effective_affinity(data, cpumask_of(cpu));
++	return IRQ_SET_MASK_OK;
++}
++
++/*
++ * Concurrent multi-vCPU handler for host-routed device IRQs (kwnet, kwblk,
++ * kwvsock, io_ring): unlike handle_simple_irq(), multiple vCPUs may receive
++ * the same IRQ bit in their respective kw_irq_words[cpu] simultaneously
++ * without IRQD_IRQ_INPROGRESS dropping the second vCPU's delivery. Falls back
++ * to handle_simple_irq() before a driver installs its action so boot-time
++ * pending IRQs are still retriggered on request_irq().
++ */
++static void wasm_handle_multiqueue_irq(struct irq_desc *desc)
++{
++	if (unlikely(!READ_ONCE(desc->action))) {
++		handle_simple_irq(desc);
++		return;
++	}
++	handle_percpu_irq(desc);
++}
++#endif
++
+ static int wasm_irq_retrigger(struct irq_data *data)
+ {
+ #ifdef CONFIG_SMP
+-	kw_irq_raise(0, BIT(data->irq));
++	int cpu = 0;
++
++	if (wasm_irq_is_multiqueue(data->irq) && kw_smp_irq_routing_enabled()) {
++		const struct cpumask *aff = irq_data_get_affinity_mask(data);
++		int target = cpumask_first_and(aff, cpu_online_mask);
++
++		if (target < nr_cpu_ids)
++			cpu = target;
++	}
++	kw_irq_raise(cpu, BIT(data->irq));
+ #else
+ 	WRITE_ONCE(wasm_host_irqs, READ_ONCE(wasm_host_irqs) | BIT(data->irq));
+ #endif
+@@ -108,6 +157,9 @@ static struct irq_chip wasm_irq_chip = {
+ 	.irq_mask	= wasm_irq_noop,
+ 	.irq_unmask	= wasm_irq_noop,
+ 	.irq_retrigger	= wasm_irq_retrigger,
++#ifdef CONFIG_SMP
++	.irq_set_affinity = wasm_irq_set_affinity,
++#endif
+ 	.flags		= IRQCHIP_SKIP_SET_WAKE,
+ };
+ 
+@@ -122,6 +174,11 @@ void __init init_IRQ(void)
+ 	irq_set_percpu_devid(WASM_IRQ_TIMER);
+ 	irq_set_chip_and_handler(WASM_IRQ_TIMER, &wasm_irq_chip,
+ 				 handle_percpu_devid_irq);
++	/* Multi-queue device IRQs may arrive concurrently on any vCPU's word. */
++	irq_set_handler(WASM_IRQ_NET, wasm_handle_multiqueue_irq);
++	irq_set_handler(WASM_IRQ_BLOCK, wasm_handle_multiqueue_irq);
++	irq_set_handler(WASM_IRQ_VSOCK, wasm_handle_multiqueue_irq);
++	irq_set_handler(WASM_IRQ_IO_RING, wasm_handle_multiqueue_irq);
+ #endif
+ }
+ 
+diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
+--- a/drivers/block/kwblk.c
++++ b/drivers/block/kwblk.c
+@@ -129,8 +129,9 @@ static int kwblk_major;
+ static unsigned int kwblk_ndevs;
+ static struct kwblk_dev *kwblk_devs[KWBLK_MAX_DEVS];
+ 
+-/* Optional shared-memory SQ/CQ ring (ring_id = 0, single 4 KiB page, CPU 0). */
++/* Optional shared-memory SQ/CQ ring (ring_id = 0, single 4 KiB page, SMP-safe). */
+ struct kwblk_ring {
++	spinlock_t lock;
+ 	struct kw_io_ring_ctrl *ctrl;
+ 	u32 sq_tail;
+ 	u32 cq_head;
+@@ -142,7 +143,9 @@ struct kwblk_ring {
+ extern unsigned long memory_start;
+ extern unsigned long memory_end;
+ 
+-static struct kwblk_ring kwblk_ring;
++static struct kwblk_ring kwblk_ring = {
++	.lock = __SPIN_LOCK_UNLOCKED(kwblk_ring.lock),
++};
+ static struct kwdax_info kwblk_dax_info;
+ static bool kwblk_dax_ready;
+ static DEFINE_SPINLOCK(kwblk_dax_lock);
+@@ -403,30 +406,46 @@ static void kwblk_ring_flush(void)
+ 	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
+ 	unsigned long flags;
+ 
+-	if (!kwblk_ring.active || !kwblk_ring.staged)
++	if (!kwblk_ring.active || !READ_ONCE(kwblk_ring.staged))
+ 		return;
+-	local_irq_save(flags);
+-	if (kwblk_ring.staged) {
++	spin_lock_irqsave(&kwblk_ring.lock, flags);
++	if (kwblk_ring.active && kwblk_ring.staged) {
+ 		kwblk_ring.staged = 0;
+ 		if (kw_io_ring_submit_need_kick(ctrl, kwblk_ring.sq_tail))
+ 			kw_io_ring_kick(KW_IO_RING_ID_BLOCK, 0);
+ 		kwblk_ring_reap();
+ 	}
+-	local_irq_restore(flags);
++	spin_unlock_irqrestore(&kwblk_ring.lock, flags);
+ }
+ 
+ static bool kwblk_ring_try_stage(struct request *rq, const struct kwblk_req *req,
+ 				 bool flush_now)
+ {
+-	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	struct kw_io_ring_ctrl *ctrl;
+ 	struct kw_io_sqe *sqe;
+ 	unsigned long flags;
+ 	u32 head, used;
+ 
+-	if (!kwblk_ring.active || req->nr_segs > 1)
++	if (!READ_ONCE(kwblk_ring.active))
++		return false;
++	if (req->nr_segs > 1) {
++		/*
++		 * Flush any prior bd->last==false staged SQEs before falling
++		 * back to legacy kwblk_submit(); otherwise if this multi-seg
++		 * request has bd->last==true, blk-mq never calls commit_rqs()
++		 * and prior staged SQEs would sit unkicked forever.
++		 */
++		if (READ_ONCE(kwblk_ring.staged))
++			kwblk_ring_flush();
+ 		return false;
++	}
+ 
+-	local_irq_save(flags);
++	spin_lock_irqsave(&kwblk_ring.lock, flags);
++	ctrl = kwblk_ring.ctrl;
++	if (!kwblk_ring.active || !ctrl) {
++		spin_unlock_irqrestore(&kwblk_ring.lock, flags);
++		return false;
++	}
+ 	head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
+ 	used = (u32)(kwblk_ring.sq_tail - head);
+ 	if (used >= ctrl->hdr.sq_cap) {
+@@ -439,7 +458,7 @@ static bool kwblk_ring_try_stage(struct request *rq, const struct kwblk_req *req
+ 		head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
+ 		used = (u32)(kwblk_ring.sq_tail - head);
+ 		if (used >= ctrl->hdr.sq_cap) {
+-			local_irq_restore(flags);
++			spin_unlock_irqrestore(&kwblk_ring.lock, flags);
+ 			return false;
+ 		}
+ 	}
+@@ -461,21 +480,29 @@ static bool kwblk_ring_try_stage(struct request *rq, const struct kwblk_req *req
+ 			kw_io_ring_kick(KW_IO_RING_ID_BLOCK, 0);
+ 		kwblk_ring_reap();
+ 	}
+-	local_irq_restore(flags);
++	spin_unlock_irqrestore(&kwblk_ring.lock, flags);
+ 	return true;
+ }
+ 
+ static irqreturn_t kwblk_ring_irq(int irq, void *dev_id)
+ {
+-	struct kw_io_ring_ctrl *ctrl = kwblk_ring.ctrl;
++	struct kw_io_ring_ctrl *ctrl;
++	unsigned long flags;
+ 	bool any;
+ 
+-	if (!kwblk_ring.active || !ctrl)
++	if (!READ_ONCE(kwblk_ring.active))
+ 		return IRQ_NONE;
+ 
++	spin_lock_irqsave(&kwblk_ring.lock, flags);
++	ctrl = kwblk_ring.ctrl;
++	if (!kwblk_ring.active || !ctrl) {
++		spin_unlock_irqrestore(&kwblk_ring.lock, flags);
++		return IRQ_NONE;
++	}
+ 	any = kwblk_ring_reap();
+ 	if (!kw_io_ring_cq_arm_event_idx(ctrl, kwblk_ring.cq_head, kwblk_ring.cq_head))
+ 		any |= kwblk_ring_reap();
++	spin_unlock_irqrestore(&kwblk_ring.lock, flags);
+ 	return any ? IRQ_HANDLED : IRQ_NONE;
+ }
+ 
+@@ -637,24 +664,39 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 			off += req->segs[i].len;
+ 		}
+ 		if (ok) {
++			if (bd->last && READ_ONCE(kwblk_ring.staged))
++				kwblk_ring_flush();
+ 			blk_mq_end_request(rq, BLK_STS_OK);
+ 			return BLK_STS_OK;
+ 		}
+ 	}
+ #ifdef CONFIG_SMP
+ 	if (smp_processor_id()) {
++		/* Multi-queue SMP routing: stage directly into shared io_ring on any vCPU. */
++		if (kw_smp_irq_routing_enabled() &&
++		    kwblk_ring_try_stage(rq, req, bd->last))
++			return BLK_STS_OK;
+ 		/* KWBLK_F_ANY_CPU_RW (all ops) or KWBLK_F_ANY_CPU (reads). */
+ 		if ((kd->info.flags & KWBLK_F_ANY_CPU_RW) ||
+ 		    ((kd->info.flags & KWBLK_F_ANY_CPU) && req->op == KWBLK_OP_READ)) {
+ 			int ret = wasm_driver_block_submit(req);
+ 
+ 			if (ret <= 0) {
++				if (bd->last && READ_ONCE(kwblk_ring.staged))
++					kwblk_ring_flush();
+ 				blk_mq_end_request(rq, errno_to_blk_status(ret));
+ 				return BLK_STS_OK;
+ 			}
+-			/* Only CPU 0's host completes requests later. */
++			/* Only CPU 0's host completes requests later unless multi-queue routing is on. */
++			if (kw_smp_irq_routing_enabled() && ret == 1) {
++				if (bd->last && READ_ONCE(kwblk_ring.staged))
++					kwblk_ring_flush();
++				return BLK_STS_OK;
++			}
+ 			WARN_ON_ONCE(ret != KWBLK_SUBMIT_DEFER);
+ 		}
++		if (bd->last && READ_ONCE(kwblk_ring.staged))
++			kwblk_ring_flush();
+ 		kwblk_defer(rq);
+ 		return BLK_STS_OK;
+ 	}
+@@ -670,7 +712,7 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ static void kwblk_commit_rqs(struct blk_mq_hw_ctx *hctx)
+ {
+ #ifdef CONFIG_SMP
+-	if (smp_processor_id())
++	if (smp_processor_id() && !kw_smp_irq_routing_enabled())
+ 		return;
+ #endif
+ 	kwblk_ring_flush();
+@@ -683,7 +725,10 @@ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ 
+ #ifdef CONFIG_SMP
+ 	/* Raised by the host (completions) or by another CPU (requests). */
+-	any = kwblk_submit_pending();
++	if (smp_processor_id() == 0)
++		any = kwblk_submit_pending();
++	else if (!list_empty(&kwblk_pending))
++		kw_irq_raise(0, BIT(WASM_IRQ_BLOCK));
+ #endif
+ 	while ((req = wasm_driver_block_reap())) {
+ 		blk_mq_end_request(blk_mq_rq_from_pdu(req),
+@@ -730,7 +775,8 @@ static int __init kwblk_add(u32 index, const struct kwblk_info *info)
+ 	kd->tag_set.ops = &kwblk_mq_ops;
+ 	kd->tag_set.nr_hw_queues =
+ 		(IS_ENABLED(CONFIG_SMP) &&
+-		 (info->flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW))) ?
++		 (kw_smp_irq_routing_enabled() ||
++		  (info->flags & (KWBLK_F_ANY_CPU | KWBLK_F_ANY_CPU_RW)))) ?
+ 		num_possible_cpus() : 1;
+ 	kd->tag_set.nr_maps = 1;
+ 	kd->tag_set.queue_depth = KWBLK_QUEUE_DEPTH;
+diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
+--- a/drivers/net/kwnet.c
++++ b/drivers/net/kwnet.c
+@@ -59,7 +59,10 @@ MODULE_PARM_DESC(mtu, "initial MTU (default 1500)");
+ struct kwnet {
+ 	struct net_device *dev;
+ 	struct napi_struct napi;
+-	u8 *bounce;			/* TX linearisation buffer (CPU 0) */
++	u8 *bounce;			/* TX linearisation buffer */
++	spinlock_t ring_lock;		/* serializes shared io_ring on multi-vCPU IRQ routing */
++	spinlock_t tx_lock;		/* serializes legacy bounce + wasm_driver_net_send */
++	spinlock_t rx_lock;		/* serializes legacy wasm_driver_net_rx_len/recv */
+ 	struct kw_io_ring_ctrl *ring;	/* optional 64x64 shared-mem io_ring */
+ 	u32 ring_sq_tail;
+ 	u32 ring_cq_head;
+@@ -70,8 +73,9 @@ struct kwnet {
+ 	struct notifier_block restore_nb;
+ #endif
+ #ifdef CONFIG_SMP
+-	struct sk_buff_head txq;	/* frames sent from other CPUs */
+-	struct work_struct tx_work;	/* sends them, on CPU 0 */
++	struct napi_struct __percpu *pcpu_napi; /* per-vCPU NAPI when SMP IRQ routing is on */
++	struct sk_buff_head txq;	/* frames sent from other CPUs (legacy mode) */
++	struct work_struct tx_work;	/* sends them, on CPU 0 (legacy mode) */
+ #endif
+ };
+ 
+@@ -174,8 +178,9 @@ static void kwnet_ring_setup(struct kwnet *priv)
+  * Unified CQE reaper for shared ring 1: always drains every published CQE
+  * before advancing ctrl->cq.head and distinguishes TX vs RX via KWNET_UD_TX_BIT.
+  */
+-static void kwnet_ring_reap(struct napi_struct *napi, struct kwnet *priv,
+-			    int *rx_done, bool *rx_more, bool *rx_oversized)
++/* Must be called with priv->ring_lock held; appends received skbs to @rx_list. */
++static void kwnet_ring_reap_locked(struct kwnet *priv, struct sk_buff_head *rx_list,
++				   int *rx_done, bool *rx_more, bool *rx_oversized)
+ {
+ 	struct net_device *dev = priv->dev;
+ 	struct kw_io_ring_ctrl *ctrl = priv->ring;
+@@ -201,10 +206,7 @@ static void kwnet_ring_reap(struct napi_struct *napi, struct kwnet *priv,
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 			dev->stats.rx_packets++;
+ 			dev->stats.rx_bytes += cqe.res;
+-			if (napi)
+-				napi_gro_receive(napi, skb);
+-			else
+-				netif_rx(skb);
++			__skb_queue_tail(rx_list, skb);
+ 			if (rx_done)
+ 				(*rx_done)++;
+ 			if (rx_more && (cqe.flags & KW_IORING_CQE_F_MORE))
+@@ -221,14 +223,28 @@ static void kwnet_ring_reap(struct napi_struct *napi, struct kwnet *priv,
+ 	}
+ }
+ 
+-static void kwnet_ring_tx_flush(struct kwnet *priv)
++static void kwnet_deliver_rx_list(struct napi_struct *napi,
++				  struct sk_buff_head *rx_list)
++{
++	struct sk_buff *skb;
++
++	while ((skb = __skb_dequeue(rx_list))) {
++		if (napi)
++			napi_gro_receive(napi, skb);
++		else
++			netif_rx(skb);
++	}
++}
++
++static void kwnet_ring_tx_flush_locked(struct kwnet *priv,
++				       struct sk_buff_head *rx_list)
+ {
+ 	if (!priv->ring_tx_staged)
+ 		return;
+ 	priv->ring_tx_staged = 0;
+ 	if (kw_io_ring_submit_need_kick(priv->ring, priv->ring_sq_tail))
+ 		kw_io_ring_kick(KW_IO_RING_ID_NET, 0);
+-	kwnet_ring_reap(NULL, priv, NULL, NULL, NULL);
++	kwnet_ring_reap_locked(priv, rx_list, NULL, NULL, NULL);
+ }
+ 
+ static int kwnet_ring_poll(struct napi_struct *napi, struct kwnet *priv,
+@@ -236,71 +252,102 @@ static int kwnet_ring_poll(struct napi_struct *napi, struct kwnet *priv,
+ {
+ 	struct kw_io_ring_ctrl *ctrl = priv->ring;
+ 	struct kw_io_sqe *sqes = kw_io_ring_sqes(ctrl);
++	struct sk_buff_head rx_list;
++	unsigned long flags;
+ 	int done = 0;
+ 	bool more = false, oversized = false;
+ 
+ 	*fallback_legacy = false;
+-	kwnet_ring_tx_flush(priv);
++	__skb_queue_head_init(&rx_list);
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	kwnet_ring_tx_flush_locked(priv, &rx_list);
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++	kwnet_deliver_rx_list(napi, &rx_list);
+ 
+ 	while (done < budget) {
+ 		int batch = min_t(int, budget - done, KWNET_RING_RX_BATCH);
+-		u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
+-		u32 avail = ctrl->hdr.sq_cap - (u32)(priv->ring_sq_tail - sq_head);
+-		int staged = 0, i;
+-
+-		if (batch > (int)avail)
+-			batch = (int)avail;
+-		if (batch <= 0)
+-			break;
++		struct sk_buff *allocs[KWNET_RING_RX_BATCH];
++		int n_alloc = 0, staged = 0, i;
+ 
+ 		for (i = 0; i < batch; i++) {
+-			struct sk_buff *skb = napi_alloc_skb(napi, KWNET_RING_RX_ALLOC);
+-			struct kw_io_sqe *sqe;
+-
+-			if (!skb)
++			allocs[i] = napi_alloc_skb(napi, KWNET_RING_RX_ALLOC);
++			if (!allocs[i])
+ 				break;
+-			sqe = &sqes[priv->ring_sq_tail & ctrl->hdr.sq_mask];
+-			sqe->opcode = KW_IORING_OP_NET_RX_BUF;
+-			sqe->flags = KW_IORING_SQE_F_NONE;
+-			sqe->dev_id = 0;
+-			sqe->len = KWNET_RING_RX_ALLOC;
+-			sqe->user_data = (u64)(unsigned long)skb;
+-			sqe->guest_addr = (u64)(unsigned long)skb->data;
+-			sqe->offset_or_port = 0;
+-			priv->ring_sq_tail++;
+-			staged++;
++			n_alloc++;
+ 		}
+-		if (!staged)
++		if (!n_alloc)
+ 			break;
+ 
+-		if (kw_io_ring_submit_need_kick(ctrl, priv->ring_sq_tail))
+-			kw_io_ring_kick(KW_IO_RING_ID_NET, 0);
++		spin_lock_irqsave(&priv->ring_lock, flags);
++		if (!priv->ring_active) {
++			spin_unlock_irqrestore(&priv->ring_lock, flags);
++			for (i = 0; i < n_alloc; i++)
++				dev_kfree_skb_any(allocs[i]);
++			break;
++		}
++		{
++			u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++			u32 avail = ctrl->hdr.sq_cap - (u32)(priv->ring_sq_tail - sq_head);
++
++			staged = min_t(int, n_alloc, (int)avail);
++			for (i = 0; i < staged; i++) {
++				struct kw_io_sqe *sqe = &sqes[priv->ring_sq_tail & ctrl->hdr.sq_mask];
++
++				sqe->opcode = KW_IORING_OP_NET_RX_BUF;
++				sqe->flags = KW_IORING_SQE_F_NONE;
++				sqe->dev_id = 0;
++				sqe->len = KWNET_RING_RX_ALLOC;
++				sqe->user_data = (u64)(unsigned long)allocs[i];
++				sqe->guest_addr = (u64)(unsigned long)allocs[i]->data;
++				sqe->offset_or_port = 0;
++				priv->ring_sq_tail++;
++			}
++			if (staged) {
++				if (kw_io_ring_submit_need_kick(ctrl, priv->ring_sq_tail))
++					kw_io_ring_kick(KW_IO_RING_ID_NET, 0);
++				more = false;
++				oversized = false;
++				kwnet_ring_reap_locked(priv, &rx_list, &done, &more, &oversized);
++			}
++		}
++		spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++		for (i = staged; i < n_alloc; i++)
++			dev_kfree_skb_any(allocs[i]);
++		/* Deliver outside ring_lock so TCP inline ACKs never deadlock. */
++		kwnet_deliver_rx_list(napi, &rx_list);
+ 
+-		more = false;
+-		oversized = false;
+-		kwnet_ring_reap(napi, priv, &done, &more, &oversized);
+ 		if (oversized) {
+-			/* Drain the oversized 64 KiB GRO superframe via legacy recv. */
+ 			*fallback_legacy = true;
+ 			return done;
+ 		}
+-		if (!more)
++		if (!staged || !more)
+ 			break;
+ 	}
+ 
+-	if (done < budget && napi_complete_done(napi, done) &&
+-	    !kw_io_ring_cq_arm_event_idx(ctrl, priv->ring_cq_head, priv->ring_cq_head))
+-		napi_schedule(napi);
++	if (done < budget && napi_complete_done(napi, done)) {
++		bool rearm = false;
++
++		spin_lock_irqsave(&priv->ring_lock, flags);
++		if (priv->ring_active &&
++		    !kw_io_ring_cq_arm_event_idx(ctrl, priv->ring_cq_head, priv->ring_cq_head))
++			rearm = true;
++		spin_unlock_irqrestore(&priv->ring_lock, flags);
++		if (rearm)
++			napi_schedule(napi);
++	}
+ 	return done;
+ }
+ 
+ static int kwnet_poll(struct napi_struct *napi, int budget)
+ {
+-	struct kwnet *priv = container_of(napi, struct kwnet, napi);
+-	struct net_device *dev = priv->dev;
++	struct net_device *dev = napi->dev;
++	struct kwnet *priv = netdev_priv(dev);
++	unsigned long flags;
+ 	int done = 0;
+ 
+-	if (priv->ring_active && wasm_driver_net_rx_len() <= KWNET_RING_RX_ALLOC) {
++	if (READ_ONCE(priv->ring_active) && wasm_driver_net_rx_len() <= KWNET_RING_RX_ALLOC) {
+ 		bool fallback_legacy = false;
+ 
+ 		done = kwnet_ring_poll(napi, priv, budget, &fallback_legacy);
+@@ -309,23 +356,31 @@ static int kwnet_poll(struct napi_struct *napi, int budget)
+ 	}
+ 
+ 	while (done < budget) {
+-		long len = wasm_driver_net_rx_len();
+-		struct sk_buff *skb;
++		long len;
++		struct sk_buff *skb = NULL;
+ 
+-		if (len <= 0)
++		spin_lock_irqsave(&priv->rx_lock, flags);
++		len = wasm_driver_net_rx_len();
++		if (len <= 0) {
++			spin_unlock_irqrestore(&priv->rx_lock, flags);
+ 			break;
++		}
+ 		if (unlikely(len > KWNET_MAX_FRAME)) {
+ 			wasm_driver_net_recv(NULL, 0);	/* drop oversized */
+ 			dev->stats.rx_dropped++;
++			spin_unlock_irqrestore(&priv->rx_lock, flags);
+ 			continue;
+ 		}
+ 		skb = napi_alloc_skb(napi, len);
+ 		if (!skb) {
+ 			wasm_driver_net_recv(NULL, 0);	/* drop it */
+ 			dev->stats.rx_dropped++;
++			spin_unlock_irqrestore(&priv->rx_lock, flags);
+ 			continue;
+ 		}
+ 		wasm_driver_net_recv(skb_put(skb, len), len);
++		spin_unlock_irqrestore(&priv->rx_lock, flags);
++
+ 		skb->protocol = eth_type_trans(skb, dev);
+ 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		dev->stats.rx_packets++;
+@@ -350,53 +405,73 @@ static irqreturn_t kwnet_irq(int irq, void *dev_id)
+ {
+ 	struct kwnet *priv = netdev_priv(dev_id);
+ 
++#ifdef CONFIG_SMP
++	if (priv->pcpu_napi) {
++		napi_schedule(this_cpu_ptr(priv->pcpu_napi));
++		return IRQ_HANDLED;
++	}
++#endif
+ 	napi_schedule(&priv->napi);
+ 	return IRQ_HANDLED;
+ }
+ 
+-/* Hand @skb to the host and consume it (on CPU 0, bottom halves off). */
++/* Hand @skb to the host and consume it (SMP-safe under tx_lock / ring_lock). */
+ static void kwnet_send(struct kwnet *priv, struct sk_buff *skb)
+ {
+ 	struct net_device *dev = priv->dev;
+ 	const void *data = skb->data;
++	unsigned long flags;
+ 
+ 	if (skb->len > KWNET_MAX_FRAME) {
+ 		dev->stats.tx_dropped++;
+ 		goto out;
+ 	}
+-	if (priv->ring_active && !skb_is_nonlinear(skb)) {
+-		struct kw_io_ring_ctrl *ctrl = priv->ring;
+-		u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
+-
+-		if ((u32)(priv->ring_sq_tail - sq_head) >= ctrl->hdr.sq_cap)
+-			kwnet_ring_tx_flush(priv);
+-		sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
+-		if ((u32)(priv->ring_sq_tail - sq_head) < ctrl->hdr.sq_cap) {
+-			struct kw_io_sqe *sqe = &kw_io_ring_sqes(ctrl)[priv->ring_sq_tail & ctrl->hdr.sq_mask];
+-
+-			sqe->opcode = KW_IORING_OP_NET_TX_FRAME;
+-			sqe->flags = KW_IORING_SQE_F_NONE;
+-			sqe->dev_id = 0;
+-			sqe->len = skb->len;
+-			sqe->user_data = ((u64)(unsigned long)skb) | KWNET_UD_TX_BIT;
+-			sqe->guest_addr = (u64)(unsigned long)skb->data;
+-			sqe->offset_or_port = 0;
+-			priv->ring_sq_tail++;
+-			priv->ring_tx_staged++;
+-			if (likely(skb->protocol != htons(KWNET_CAP_ETHERTYPE))) {
+-				dev->stats.tx_packets++;
+-				dev->stats.tx_bytes += skb->len;
++	if (READ_ONCE(priv->ring_active) && !skb_is_nonlinear(skb)) {
++		struct sk_buff_head rx_list;
++		bool queued = false;
++
++		__skb_queue_head_init(&rx_list);
++		spin_lock_irqsave(&priv->ring_lock, flags);
++		if (priv->ring_active) {
++			struct kw_io_ring_ctrl *ctrl = priv->ring;
++			u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++
++			if ((u32)(priv->ring_sq_tail - sq_head) >= ctrl->hdr.sq_cap)
++				kwnet_ring_tx_flush_locked(priv, &rx_list);
++			sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++			if ((u32)(priv->ring_sq_tail - sq_head) < ctrl->hdr.sq_cap) {
++				struct kw_io_sqe *sqe = &kw_io_ring_sqes(ctrl)[priv->ring_sq_tail & ctrl->hdr.sq_mask];
++
++				sqe->opcode = KW_IORING_OP_NET_TX_FRAME;
++				sqe->flags = KW_IORING_SQE_F_NONE;
++				sqe->dev_id = 0;
++				sqe->len = skb->len;
++				sqe->user_data = ((u64)(unsigned long)skb) | KWNET_UD_TX_BIT;
++				sqe->guest_addr = (u64)(unsigned long)skb->data;
++				sqe->offset_or_port = 0;
++				priv->ring_sq_tail++;
++				priv->ring_tx_staged++;
++				if (likely(skb->protocol != htons(KWNET_CAP_ETHERTYPE))) {
++					dev->stats.tx_packets++;
++					dev->stats.tx_bytes += skb->len;
++				}
++				if (!netdev_xmit_more() || priv->ring_tx_staged >= KW_IO_RING_MAX_BATCH)
++					kwnet_ring_tx_flush_locked(priv, &rx_list);
++				queued = true;
+ 			}
+-			if (!netdev_xmit_more() || priv->ring_tx_staged >= KW_IO_RING_MAX_BATCH)
+-				kwnet_ring_tx_flush(priv);
+-			return;
+ 		}
++		spin_unlock_irqrestore(&priv->ring_lock, flags);
++		kwnet_deliver_rx_list(NULL, &rx_list);
++		if (queued)
++			return;
+ 	}
++	spin_lock_irqsave(&priv->tx_lock, flags);
+ 	if (skb_is_nonlinear(skb)) {
+ 		skb_copy_bits(skb, 0, priv->bounce, skb->len);
+ 		data = priv->bounce;
+ 	}
+ 	wasm_driver_net_send(data, skb->len);
++	spin_unlock_irqrestore(&priv->tx_lock, flags);
+ 	if (likely(skb->protocol != htons(KWNET_CAP_ETHERTYPE))) {
+ 		dev->stats.tx_packets++;
+ 		dev->stats.tx_bytes += skb->len;
+@@ -423,8 +498,9 @@ static netdev_tx_t kwnet_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	struct kwnet *priv = netdev_priv(dev);
+ 
+ #ifdef CONFIG_SMP
+-	/* In order behind frames that wait for CPU 0. */
+-	if (smp_processor_id() || !skb_queue_empty_lockless(&priv->txq)) {
++	/* Multi-queue SMP routing: send directly from any vCPU without CPU 0 bounce. */
++	if (!kw_smp_irq_routing_enabled() &&
++	    (smp_processor_id() || !skb_queue_empty_lockless(&priv->txq))) {
+ 		skb_queue_tail(&priv->txq, skb);
+ 		queue_work_on(0, system_highpri_wq, &priv->tx_work);
+ 		return NETDEV_TX_OK;
+@@ -479,8 +555,15 @@ static int kwnet_set_features(struct net_device *dev,
+ static int kwnet_open(struct net_device *dev)
+ {
+ 	struct kwnet *priv = netdev_priv(dev);
++#ifdef CONFIG_SMP
++	int cpu;
+ 
+-	napi_enable(&priv->napi);
++	if (priv->pcpu_napi) {
++		for_each_possible_cpu(cpu)
++			napi_enable(per_cpu_ptr(priv->pcpu_napi, cpu));
++	} else
++#endif
++		napi_enable(&priv->napi);
+ 	netif_carrier_on(dev);
+ 	netif_start_queue(dev);
+ 	kwnet_announce_caps(dev, dev->features);
+@@ -497,10 +580,19 @@ static int kwnet_open(struct net_device *dev)
+ static int kwnet_stop(struct net_device *dev)
+ {
+ 	struct kwnet *priv = netdev_priv(dev);
++#ifdef CONFIG_SMP
++	int cpu;
++#endif
+ 
+ 	netif_stop_queue(dev);
+ 	netif_carrier_off(dev);
+-	napi_disable(&priv->napi);
++#ifdef CONFIG_SMP
++	if (priv->pcpu_napi) {
++		for_each_possible_cpu(cpu)
++			napi_disable(per_cpu_ptr(priv->pcpu_napi, cpu));
++	} else
++#endif
++		napi_disable(&priv->napi);
+ #ifdef CONFIG_SMP
+ 	cancel_work_sync(&priv->tx_work);
+ 	skb_queue_purge(&priv->txq);
+@@ -562,10 +654,26 @@ static int __init kwnet_init(void)
+ 		eth_hw_addr_set(dev, mac);
+ 	else
+ 		eth_hw_addr_random(dev);
+-	netif_napi_add(dev, &priv->napi, kwnet_poll);
++	spin_lock_init(&priv->ring_lock);
++	spin_lock_init(&priv->tx_lock);
++	spin_lock_init(&priv->rx_lock);
+ #ifdef CONFIG_SMP
++	if (kw_smp_irq_routing_enabled()) {
++		priv->pcpu_napi = alloc_percpu(struct napi_struct);
++		if (priv->pcpu_napi) {
++			int cpu;
++
++			for_each_possible_cpu(cpu)
++				netif_napi_add(dev, per_cpu_ptr(priv->pcpu_napi, cpu),
++					       kwnet_poll);
++		}
++	}
++	if (!priv->pcpu_napi)
++		netif_napi_add(dev, &priv->napi, kwnet_poll);
+ 	skb_queue_head_init(&priv->txq);
+ 	INIT_WORK(&priv->tx_work, kwnet_tx_work);
++#else
++	netif_napi_add(dev, &priv->napi, kwnet_poll);
+ #endif
+ 	netif_carrier_off(dev);
+ 
+@@ -592,7 +700,16 @@ static int __init kwnet_init(void)
+ 		free_irq(WASM_IRQ_IO_RING, dev);
+ 	free_irq(WASM_IRQ_NET, dev);
+ err_napi:
+-	netif_napi_del(&priv->napi);
++#ifdef CONFIG_SMP
++	if (priv->pcpu_napi) {
++		int cpu;
++
++		for_each_possible_cpu(cpu)
++			netif_napi_del(per_cpu_ptr(priv->pcpu_napi, cpu));
++		free_percpu(priv->pcpu_napi);
++	} else
++#endif
++		netif_napi_del(&priv->napi);
+ 	kvfree(priv->bounce);
+ err_free:
+ 	free_netdev(dev);
+diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
+--- a/net/vmw_vsock/kwvsock.c
++++ b/net/vmw_vsock/kwvsock.c
+@@ -149,7 +149,7 @@ static struct kwvsock kwvsock;
+  */
+ #ifdef CONFIG_SMP
+ #define KWVSOCK_CPU	0
+-#define kwvsock_worker(name)	kthread_run_worker_on_cpu(KWVSOCK_CPU, 0, name "/%u")
++#define kwvsock_worker(name) 	(kw_smp_irq_routing_enabled() ? kthread_run_worker(0, name) : 	 kthread_run_worker_on_cpu(KWVSOCK_CPU, 0, name "/%u"))
+ #else
+ #define kwvsock_worker(name)	kthread_run_worker(0, name)
+ #endif
+@@ -366,7 +366,7 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
+ 	 * packets.
+ 	 */
+ #ifdef CONFIG_SMP
+-	if (smp_processor_id() && !kwvsock.any_cpu_tx) {
++	if (smp_processor_id() && !kwvsock.any_cpu_tx && !kw_smp_irq_routing_enabled()) {
+ 		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
+ 		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
+ 		return len;
+@@ -658,7 +658,7 @@ void kwvsock_drain_rx_inline(int max_pkts)
+ 	if (!kwvsock.rx_worker || in_interrupt())
+ 		return;
+ #ifdef CONFIG_SMP
+-	if (raw_smp_processor_id() != KWVSOCK_CPU)
++	if (raw_smp_processor_id() != KWVSOCK_CPU && !kw_smp_irq_routing_enabled())
+ 		return;
+ #endif
+ 	if (!wasm_driver_vsock_rx_len())
+@@ -669,7 +669,7 @@ void kwvsock_drain_rx_inline(int max_pkts)
+ 		int rc;
+ 
+ #ifdef CONFIG_SMP
+-		if (raw_smp_processor_id() != KWVSOCK_CPU)
++		if (raw_smp_processor_id() != KWVSOCK_CPU && !kw_smp_irq_routing_enabled())
+ 			break;
+ #endif
+ 		rc = kwvsock_rx_drain_one();

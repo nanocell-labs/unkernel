@@ -56,12 +56,26 @@ sockets stay, so new connections work.
 On SMP its workers run on CPU 0, where the host's imports answer, and
 another CPU's packets wait in the tx queue.
 ---
- net/vmw_vsock/Kconfig   |  13 ++
- net/vmw_vsock/Makefile  |   1 +
- net/vmw_vsock/kwvsock.c | 463 ++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 477 insertions(+)
+ include/net/af_vsock.h   |   4 +
+ net/vmw_vsock/Kconfig    |  13 +
+ net/vmw_vsock/Makefile   |   1 +
+ net/vmw_vsock/af_vsock.c |   4 +
+ net/vmw_vsock/kwvsock.c  | 538 +++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 560 insertions(+)
  create mode 100644 net/vmw_vsock/kwvsock.c
 
+diff --git a/include/net/af_vsock.h b/include/net/af_vsock.h
+--- a/include/net/af_vsock.h
++++ b/include/net/af_vsock.h
+@@ -331,4 +331,8 @@ static inline bool vsock_net_check_mode(struct net *ns0, struct net *ns1)
+ 	 */
+ 	return mode0 == VSOCK_NET_MODE_GLOBAL && mode0 == mode1;
+ }
++#ifdef CONFIG_KWVSOCK
++void kwvsock_drain_rx_inline(int max_pkts);
++#endif
++
+ #endif /* __AF_VSOCK_H__ */
 diff --git a/net/vmw_vsock/Kconfig b/net/vmw_vsock/Kconfig
 --- a/net/vmw_vsock/Kconfig
 +++ b/net/vmw_vsock/Kconfig
@@ -96,11 +110,25 @@ diff --git a/net/vmw_vsock/Makefile b/net/vmw_vsock/Makefile
  
  vsock-y += af_vsock.o af_vsock_tap.o vsock_addr.o
  vsock-$(CONFIG_BPF_SYSCALL) += vsock_bpf.o
+diff --git a/net/vmw_vsock/af_vsock.c b/net/vmw_vsock/af_vsock.c
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -2413,6 +2413,10 @@ static int vsock_connectible_sendmsg(struct socket *sock, struct msghdr *msg,
+ 		err = sk_stream_error(sk, msg->msg_flags, err);
+ 
+ 	release_sock(sk);
++#ifdef CONFIG_KWVSOCK
++	if (err > 0)
++		kwvsock_drain_rx_inline(4);
++#endif
+ 	return err;
+ }
+ 
 diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 new file mode 100644
 --- /dev/null
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,538 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwvsock: an AF_VSOCK transport to the JavaScript host (unkernel).
@@ -154,6 +182,7 @@ new file mode 100644
 +#include <linux/kthread.h>
 +#include <linux/kw_park.h>
 +#include <linux/module.h>
++#include <linux/mutex.h>
 +#include <linux/notifier.h>
 +#include <linux/sched/mm.h>
 +#include <linux/skbuff.h>
@@ -167,6 +196,9 @@ new file mode 100644
 +
 +/* Largest packet (header and payload) the host may queue for the guest. */
 +#define KWVSOCK_RX_MAX		SKB_WITH_OVERHEAD(PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER)
++
++/* Optional capability flag returned (> 0) by wasm_driver_vsock_init(). */
++#define KWVSOCK_F_ANY_CPU_TX	(1U << 0)
 +
 +/*
 + * Packets a work item moves per run; with more left it requeues itself.
@@ -218,6 +250,9 @@ new file mode 100644
 +	struct kthread_delayed_work rx_work;
 +	void *tx_bounce;		/* a nonlinear packet's payload, made linear */
 +	void *rx_bounce;		/* a packet on its way into a nonlinear skb */
++	spinlock_t tx_bounce_lock;	/* serializes tx_bounce when any_cpu_tx is on */
++	struct mutex rx_lock;		/* serializes host RX drain and rx_bounce */
++	bool any_cpu_tx;		/* host serves wasm_driver_vsock_send on any CPU */
 +	unsigned long rx_dropped;	/* malformed packets from the host */
 +};
 +
@@ -243,13 +278,18 @@ new file mode 100644
 +static bool kwvsock_xmit(struct sk_buff *skb)
 +{
 +	const void *data = skb->data;
++	unsigned long flags = 0;
++	bool nonlinear = skb->len && skb_is_nonlinear(skb);
 +	int ret;
 +
-+	if (skb->len && skb_is_nonlinear(skb)) {
++	if (nonlinear) {
++		spin_lock_irqsave(&kwvsock.tx_bounce_lock, flags);
 +		skb_copy_bits(skb, 0, kwvsock.tx_bounce, skb->len);
 +		data = kwvsock.tx_bounce;
 +	}
 +	ret = wasm_driver_vsock_send(virtio_vsock_hdr(skb), skb->len ? data : NULL, skb->len);
++	if (nonlinear)
++		spin_unlock_irqrestore(&kwvsock.tx_bounce_lock, flags);
 +	if (ret == -EAGAIN)
 +		return false;
 +	/* Any other result: the host has it, or never will (an error). */
@@ -294,7 +334,7 @@ new file mode 100644
 +	 * packets.
 +	 */
 +#ifdef CONFIG_SMP
-+	if (smp_processor_id()) {
++	if (smp_processor_id() && !kwvsock.any_cpu_tx) {
 +		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
 +		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +		return len;
@@ -408,50 +448,108 @@ new file mode 100644
 +	skb->len = 0;
 +}
 +
-+static void kwvsock_rx_work(struct kthread_work *work)
++/*
++ * Receive and deliver one queued host packet.
++ * Returns: 1 if a packet was processed (delivered or malformed-dropped),
++ *          0 if the host RX queue is empty,
++ *          -ENOMEM if skb allocation failed (caller should retry later).
++ */
++static int kwvsock_rx_drain_one(void)
 +{
++	u32 len = wasm_driver_vsock_rx_len(), payload;
++	struct virtio_vsock_hdr *hdr;
++	struct sk_buff *skb;
 +	unsigned int noreclaim;
++
++	if (!len)
++		return 0;
++	if (len < sizeof(*hdr) || len > KWVSOCK_RX_MAX) {
++		wasm_driver_vsock_recv(NULL, 0);
++		kwvsock.rx_dropped++;
++		return 1;
++	}
++	skb = kwvsock_rx_alloc(len);
++	if (!skb)
++		return -ENOMEM;
++	kwvsock_rx_copy(skb, len);
++	hdr = virtio_vsock_hdr(skb);
++	payload = le32_to_cpu(hdr->len);
++	if (payload != len - sizeof(*hdr)) {
++		kfree_skb(skb);
++		kwvsock.rx_dropped++;
++		return 1;
++	}
++	if (payload)
++		virtio_vsock_skb_put(skb, payload);
++	virtio_transport_deliver_tap_pkt(skb);
++	/*
++	 * NULL: global mode, as virtio-vsock (no local-mode namespaces).
++	 * The few small allocations below (an answer, a connection's
++	 * socket) must not wait for memory either.
++	 */
++	noreclaim = memalloc_noreclaim_save();
++	virtio_transport_recv_pkt(&kwvsock_transport, skb, NULL);
++	memalloc_noreclaim_restore(noreclaim);
++	return 1;
++}
++
++/*
++ * Synchronously drain up to @max_pkts host replies that arrived inline during
++ * wasm_driver_vsock_send() (e.g. host 9P/vsock handlers that push the reply
++ * before returning). Must be called from task context with no socket lock held
++ * (virtio_transport_recv_pkt() takes lock_sock()).
++ */
++void kwvsock_drain_rx_inline(int max_pkts)
++{
 +	int n;
 +
-+	for (n = 0; n < KWVSOCK_BATCH; n++) {
-+		u32 len = wasm_driver_vsock_rx_len(), payload;
-+		struct virtio_vsock_hdr *hdr;
-+		struct sk_buff *skb;
++	if (!kwvsock.rx_worker || in_interrupt())
++		return;
++#ifdef CONFIG_SMP
++	if (raw_smp_processor_id() != KWVSOCK_CPU)
++		return;
++#endif
++	if (!wasm_driver_vsock_rx_len())
++		return;
++	if (!mutex_trylock(&kwvsock.rx_lock))
++		return;
++	for (n = 0; n < max_pkts; n++) {
++		int rc;
 +
-+		if (!len)
++#ifdef CONFIG_SMP
++		if (raw_smp_processor_id() != KWVSOCK_CPU)
 +			break;
-+		if (len < sizeof(*hdr) || len > KWVSOCK_RX_MAX) {
-+			wasm_driver_vsock_recv(NULL, 0);
-+			kwvsock.rx_dropped++;
-+			continue;
++#endif
++		rc = kwvsock_rx_drain_one();
++		if (rc == 0)
++			break;
++		if (rc < 0) {
++			kthread_queue_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work,
++						   msecs_to_jiffies(10));
++			break;
 +		}
-+		skb = kwvsock_rx_alloc(len);
-+		if (!skb) {
++	}
++	mutex_unlock(&kwvsock.rx_lock);
++}
++
++static void kwvsock_rx_work(struct kthread_work *work)
++{
++	int n;
++
++	mutex_lock(&kwvsock.rx_lock);
++	for (n = 0; n < KWVSOCK_BATCH; n++) {
++		int rc = kwvsock_rx_drain_one();
++
++		if (rc == 0)
++			break;
++		if (rc < 0) {
 +			/* The host keeps the packet: try again a little later. */
 +			kthread_queue_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work,
 +						   msecs_to_jiffies(10));
 +			break;
 +		}
-+		kwvsock_rx_copy(skb, len);
-+		hdr = virtio_vsock_hdr(skb);
-+		payload = le32_to_cpu(hdr->len);
-+		if (payload != len - sizeof(*hdr)) {
-+			kfree_skb(skb);
-+			kwvsock.rx_dropped++;
-+			continue;
-+		}
-+		if (payload)
-+			virtio_vsock_skb_put(skb, payload);
-+		virtio_transport_deliver_tap_pkt(skb);
-+		/*
-+		 * NULL: global mode, as virtio-vsock (no local-mode namespaces).
-+		 * The few small allocations below (an answer, a connection's
-+		 * socket) must not wait for memory either.
-+		 */
-+		noreclaim = memalloc_noreclaim_save();
-+		virtio_transport_recv_pkt(&kwvsock_transport, skb, NULL);
-+		memalloc_noreclaim_restore(noreclaim);
 +	}
++	mutex_unlock(&kwvsock.rx_lock);
 +	/* More may be queued: go on in a fresh item (the thread may park between). */
 +	if (n == KWVSOCK_BATCH)
 +		kthread_mod_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work, 0);
@@ -502,11 +600,16 @@ new file mode 100644
 +{
 +	int err;
 +
-+	if (wasm_driver_vsock_init(KWVSOCK_GUEST_CID, KWVSOCK_RX_MAX) < 0) {
++	err = wasm_driver_vsock_init(KWVSOCK_GUEST_CID, KWVSOCK_RX_MAX);
++	if (err < 0) {
 +		pr_info("kwvsock: no host vsock\n");
 +		return 0;
 +	}
++	if (err > 0 && (err & KWVSOCK_F_ANY_CPU_TX))
++		kwvsock.any_cpu_tx = true;
 +
++	spin_lock_init(&kwvsock.tx_bounce_lock);
++	mutex_init(&kwvsock.rx_lock);
 +	skb_queue_head_init(&kwvsock.tx_queue);
 +	kthread_init_work(&kwvsock.tx_work, kwvsock_tx_work);
 +	kthread_init_delayed_work(&kwvsock.rx_work, kwvsock_rx_work);
