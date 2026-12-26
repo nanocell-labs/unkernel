@@ -235,10 +235,12 @@ prepare_kernel_tree() {
 	# The emulator contract (include/kw_emu.h) is the source of truth; the
 	# kernel tree has a copy (arch/wasm/include/asm/kw_emu.h). Keep the build consistent if they
 	# drift, and say so: the kernel patch needs updating.
-	if ! cmp -s "$root/include/kw_emu.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
-		echo "warning: include/kw_emu.h differs from the kernel tree's arch/wasm/include/asm/kw_emu.h;" >&2
+	local kwemu_hdr="$root/include/kw_emu.h"
+	[ -f "$root/zig-out/include/kw_emu.h" ] && kwemu_hdr="$root/zig-out/include/kw_emu.h"
+	if ! cmp -s "$kwemu_hdr" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
+		echo "warning: $kwemu_hdr differs from the kernel tree's arch/wasm/include/asm/kw_emu.h;" >&2
 		echo "  copying it (commit it on kw-arm64-user and run kernel/build.sh patches)" >&2
-		cp "$root/include/kw_emu.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"
+		cp "$kwemu_hdr" "$ksrc/arch/wasm/include/asm/kw_emu.h"
 	fi
 }
 
@@ -363,8 +365,18 @@ build_kernel() {
 	[ -x "$toolchain/wasm-ld" ] && [ "$(cat "$toolchain/.llvm-patches" 2>/dev/null)" = "$(llvm_patches_sum)" ] ||
 		build_toolchain
 	prepare_kernel_tree
-	kernel_stamps
 	kwemu="$(kwemu_obj "$variant")" || exit 1
+	# Sync kw_emu.h from the built kwemu package prefix (when present) in case
+	# the external Zig dependency updated the header relative to in-tree include/.
+	if [ -n "$kwemu" ]; then
+		local built_hdr="${kwemu%/*/*}/include/kw_emu.h"
+		if [ -f "$built_hdr" ] && ! cmp -s "$built_hdr" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
+			echo "warning: $built_hdr differs from the kernel tree's arch/wasm/include/asm/kw_emu.h;" >&2
+			echo "  copying it (commit it on kw-arm64-user and run kernel/build.sh patches)" >&2
+			cp "$built_hdr" "$ksrc/arch/wasm/include/asm/kw_emu.h"
+		fi
+	fi
+	kernel_stamps
 	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
 		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
 		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU="$kwemu")

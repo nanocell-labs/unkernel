@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) void {
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
     const cache_grow_after = b.option(u32, "kwemu-cache-grow-after", "kwemu, for tests: caches that can grow do so after this many compiles, whatever they dropped (default: 0 = never)") orelse 0;
+    const kwemu_local = b.option(bool, "kwemu-local", "kwemu: build from in-tree src/ and include/ instead of the external kwemu Zig package (default: false)") orelse false;
+    const kw_dep: ?*std.Build.Dependency = if (kwemu_local) null else b.dependency("kwemu", .{});
     const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
     const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
@@ -71,22 +73,22 @@ pub fn build(b: *std.Build) void {
         else
             &.{ .bulk_memory, .sign_ext, .nontrapping_fptoint, .mutable_globals }),
     });
-    const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
-    const kw_h_native = kwHeader(b, native, optimize);
-    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
+    const kw_h_wasm = kwHeader(b, kw_dep, wasm64, lib_optimize);
+    const kw_h_native = kwHeader(b, kw_dep, native, optimize);
+    const lib_wasm_mod = kwemuModule(b, kw_dep, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a
     const obj_wasm = b.addObject(.{ .name = "kwemu", .root_module = lib_wasm_mod });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
-    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h").step);
-    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
+    b.getInstallStep().dependOn(&b.addInstallHeaderFile(kwPath(b, kw_dep, "include/kw_emu.h"), "kw_emu.h").step);
+    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, kw_dep, native, optimize, kw_h_native, kw_opts_mod) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
     // Test harness ("kernel" driving the C ABI only), native and wasm64.
     const harness_native = b.addExecutable(.{
         .name = "kwemu-harness",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/emu/harness_native.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/emu/harness_native.zig"),
             .target = native,
             .optimize = optimize,
             .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
@@ -97,7 +99,7 @@ pub fn build(b: *std.Build) void {
     const harness_wasm = b.addExecutable(.{
         .name = "kwemu-harness",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/emu/harness_wasm.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/emu/harness_wasm.zig"),
             .target = wasm64,
             .optimize = lib_optimize,
             .strip = lib_optimize != .Debug,
@@ -114,12 +116,12 @@ pub fn build(b: *std.Build) void {
     const lib_wasm_jit = if (jit) lib_wasm else b.addLibrary(.{
         .name = "kwemu-jit",
         .linkage = .static,
-        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod),
+        .root_module = kwemuModule(b, kw_dep, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod),
     });
     const harness_jit = b.addExecutable(.{
         .name = "kwemu-harness-jit",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/emu/harness_wasm.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/emu/harness_wasm.zig"),
             .target = wasm64,
             .optimize = lib_optimize,
             .strip = lib_optimize != .Debug,
@@ -133,7 +135,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(harness_jit); // zig-out/bin/kwemu-harness-jit.wasm
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
-    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod) });
+    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, kw_dep, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod) });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm_jit.getEmittedBin(), "kwemu-jit.o").step);
 
     // A64 guests: ARMv8.0-A (the generic cpu: FP and AdvSIMD, no LSE), no
@@ -144,15 +146,15 @@ pub fn build(b: *std.Build) void {
         .abi = .musl,
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
     });
-    for (a64_guests) |name| addA64Guest(b, a64_target, name, b.fmt("test/guest/a64/{s}.c", .{name}));
-    for (a64_ports) |p| addA64Guest(b, a64_target, p[0], p[1]);
+    for (a64_guests) |name| addA64Guest(b, kw_dep, a64_target, name, b.fmt("test/guest/a64/{s}.c", .{name}));
+    for (a64_ports) |p| addA64Guest(b, kw_dep, a64_target, p[0], p[1]);
 
     // A64 coverage classifier (test/a64-coverage.mjs): which raw words the
     // interpreter rejects as ILLEGAL, and the group each one is routed to.
     const a64_classify = b.addExecutable(.{
         .name = "kwemu-a64-classify",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/a64_classify.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/a64_classify.zig"),
             .target = native,
             .optimize = optimize,
             .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
@@ -164,14 +166,14 @@ pub fn build(b: *std.Build) void {
     // A64 guests under kwemu (native and wasm64) against qemu-aarch64 (the
     // comparison is skipped, with a note, without qemu-aarch64 on PATH).
     const a64_e2e = b.addSystemCommand(&.{"node"});
-    a64_e2e.addFileArg(b.path("test/a64-test.mjs"));
+    a64_e2e.addFileArg(kwPath(b, kw_dep, "test/a64-test.mjs"));
     a64_e2e.addArg(b.getInstallPath(.prefix, ""));
     a64_e2e.step.dependOn(b.getInstallStep());
     a64_e2e.has_side_effects = true;
     const unit_a64 = b.addTest(.{
         .name = "a64-unit",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tests_a64.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/tests_a64.zig"),
             .target = native,
             // ReleaseSafe: the tier's block fuzz runs millions of
             // instructions on two machines; safety checks stay on.
@@ -185,13 +187,13 @@ pub fn build(b: *std.Build) void {
     const unit_a64_wasm = b.addTest(.{
         .name = "a64-unit-jit",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tests_a64_wasm.zig"),
+            .root_source_file = kwPath(b, kw_dep, "src/tests_a64_wasm.zig"),
             .target = wasm64,
             .optimize = .ReleaseSafe,
             .single_threaded = true,
             .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
         }),
-        .test_runner = .{ .path = b.path("src/test_runner_wasm.zig"), .mode = .simple },
+        .test_runner = .{ .path = kwPath(b, kw_dep, "src/test_runner_wasm.zig"), .mode = .simple },
         // Only these: the rest (softfloat, AdvSIMD primitives) is pulled in
         // through imports and does not depend on the JIT.
         .filters = &.{ "a64 tier", "a64 jit" },
@@ -200,14 +202,14 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm.rdynamic = true;
     unit_a64_wasm.export_table = true;
     const unit_a64_wasm_run = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_run.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_run.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_run.addArgs(&.{ "--name", "a64" });
     unit_a64_wasm_run.has_side_effects = true;
     // Again with a host that offers no SIMD (jitcore.zig cap_simd): the
     // i64 register locals and generic calls instead of v128 code.
     const unit_a64_wasm_nosimd = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_nosimd.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_nosimd.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_nosimd.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_nosimd.addArgs(&.{ "--name", "a64-nosimd" });
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
@@ -215,7 +217,7 @@ pub fn build(b: *std.Build) void {
     // And with SIMD but no fused multiply-adds (jitcore.zig cap_fma; Safari,
     // or an x86-64 without FMA3): the FMA paths that need no relaxed SIMD.
     const unit_a64_wasm_nofma = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_nofma.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_nofma.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_nofma.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_nofma.addArgs(&.{ "--name", "a64-nofma" });
     unit_a64_wasm_nofma.setEnvironmentVariable("KWEMU_JIT_FMA", "0");
@@ -223,14 +225,14 @@ pub fn build(b: *std.Build) void {
     // Again with regions in module format v2 and chaining between modules
     // (jitcore.zig cap_v2, cap_chain), with tail calls and, for v2, without.
     const unit_a64_wasm_v2 = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_v2.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_v2.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_v2.addArgs(&.{ "--name", "a64-v2" });
     unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_V2", "1");
     unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
     unit_a64_wasm_v2.has_side_effects = true;
     const unit_a64_wasm_v2nt = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_v2nt.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2nt.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_v2nt.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_v2nt.addArgs(&.{ "--name", "a64-v2-notail" });
     unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_V2", "1");
@@ -238,14 +240,14 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_v2nt.has_side_effects = true;
     // And as jit.ts runs it by default: one-function regions with chaining.
     const unit_a64_wasm_chain = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_chain.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_chain.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_chain.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_chain.addArgs(&.{ "--name", "a64-chain" });
     unit_a64_wasm_chain.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
     unit_a64_wasm_chain.has_side_effects = true;
     // WebKit uses the v1 loop instead of tail calls across instances.
     const unit_a64_wasm_loop = b.addSystemCommand(&.{"node"});
-    unit_a64_wasm_loop.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_loop.addFileArg(kwPath(b, kw_dep, "test/kwemu-unit-wasm.mjs"));
     unit_a64_wasm_loop.addFileArg(unit_a64_wasm.getEmittedBin());
     unit_a64_wasm_loop.addArgs(&.{ "--name", "a64-loop" });
     unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_V2", "0");
@@ -278,9 +280,13 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     return o.createModule();
 }
 
-fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn kwPath(b: *std.Build, kw_dep: ?*std.Build.Dependency, sub_path: []const u8) std.Build.LazyPath {
+    return if (kw_dep) |d| d.path(sub_path) else b.path(sub_path);
+}
+
+fn kwHeader(b: *std.Build, kw_dep: ?*std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const tc = b.addTranslateC(.{
-        .root_source_file = b.path("include/kw_emu.h"),
+        .root_source_file = kwPath(b, kw_dep, "include/kw_emu.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = false,
@@ -288,9 +294,9 @@ fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     return tc.createModule();
 }
 
-fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module) *std.Build.Module {
+fn kwemuModule(b: *std.Build, kw_dep: ?*std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module) *std.Build.Module {
     return b.createModule(.{
-        .root_source_file = b.path("src/libkwemu.zig"),
+        .root_source_file = kwPath(b, kw_dep, "src/libkwemu.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
@@ -300,9 +306,9 @@ fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     });
 }
 
-fn addA64Guest(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, src: []const u8) void {
+fn addA64Guest(b: *std.Build, kw_dep: ?*std.Build.Dependency, target: std.Build.ResolvedTarget, name: []const u8, src: []const u8) void {
     const mod = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true });
-    mod.addCSourceFile(.{ .file = b.path(src), .flags = &.{ "-std=gnu11", "-Wall", "-fno-vectorize", "-fno-slp-vectorize" } });
+    mod.addCSourceFile(.{ .file = kwPath(b, kw_dep, src), .flags = &.{ "-std=gnu11", "-Wall", "-fno-vectorize", "-fno-slp-vectorize" } });
     mod.linkSystemLibrary("m", .{});
     const exe = b.addExecutable(.{ .name = b.fmt("a64-{s}", .{name}), .root_module = mod, .linkage = .static });
     installGuest(b, exe, b.fmt("a64/{s}", .{name}));

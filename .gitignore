@@ -1,6 +1,7 @@
 vendor/
 .zig-cache/
 zig-out/
+zig-pkg/
 node_modules/
 __pycache__/
 dist/
