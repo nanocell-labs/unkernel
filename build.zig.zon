@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .kwemu = .{
-            .url = "https://github.com/nanocell-labs/kwemu/archive/0956f090a43c1d7acd8d557d362d3463fd82419e.tar.gz",
+            .url = "https://github.com/nanocell-labs/kwemu/archive/8a364631a1bac7d8a0808684255cacec9fea5cab.tar.gz",
             .hash = "kwemu-0.0.0-0sCIFE45TAC_BiO-rp0PRpoNejcDIENKwWlxn9gt49bj",
         },
     },
