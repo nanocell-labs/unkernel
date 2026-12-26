@@ -1341,6 +1341,10 @@ export class Kernel {
 			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).
 			wasm_sync_begin: (): void => k.syncBegan(),
 			wasm_sync_end: (): void => k.syncEnded(),
+			// Balloon / page_reporting free-memory hint (arch/wasm/mm/balloon.c): no-op on JS hosts.
+			wasm_mem_discard: (): number => 0,
+			// Paravirt crypto/zstd offload (drivers/misc/kwaccel.c): unsupported on JS hosts (-EOPNOTSUPP).
+			wasm_driver_accel_op: (): number => -95,
 			// (JSPI) Suspends only for snapshot({ commit }), which holds the kernel at its consistent point.
 			wasm_snapshot_point: new WebAssembly.Suspending((result: number, blocker: bigint, freeMap: bigint, freeBits: bigint) => k.snapshotPoint(result, blocker, freeMap, freeBits)),
 

@@ -300,8 +300,10 @@ static void tests(const struct entry_regs *entry, const char *self, char **envp)
 	check((getauxval(16) & 3) == 3, "AT_HWCAP has FP and ASIMD");
 	hex(getauxval(16));
 	puts_(" AT_HWCAP\n");
-	check(getauxval(26) == 0 && getauxval(29) == 0 && getauxval(33) == 0 && getauxval(51) == 4720 &&
-	      seq((char *)getauxval(15), "aarch64"), "auxv: HWCAP2/3 0, no vDSO, MINSIGSTKSZ 4720, platform aarch64");
+	u64 ehdr = getauxval(33);
+	int vdso_ok = !ehdr || (*(const u32 *)ehdr == 0x464c457fU);
+	check(getauxval(26) == 0 && getauxval(29) == 0 && vdso_ok && getauxval(51) == 4720 &&
+	      seq((char *)getauxval(15), "aarch64"), "auxv: HWCAP2/3 0, valid vDSO/none, MINSIGSTKSZ 4720, platform aarch64");
 	check(sys(NR_personality, 8 /* PER_LINUX32 */) == -22 && sys(NR_personality, 0xffffffff) == 0,
 	      "personality(PER_LINUX32) = -EINVAL");
 	check(sys(NR_mmap, 0, 4096, 3, 0x22, -1, 1) == -22, "mmap with an unaligned offset: -EINVAL");
@@ -326,29 +328,31 @@ static void tests(const struct entry_regs *entry, const char *self, char **envp)
 	      "sigreturn: x19, V9 and FPCR from the frame, V8 kept");
 	check(x29_seen > sp_seen, "x29 points to the frame record above the frame");
 
-	/* without SA_RESTORER: [sigpage] */
+	/* without SA_RESTORER: [vdso] (__kernel_rt_sigreturn at +0x400) or [sigpage] (+0x0) */
+	u64 tramp_off = ehdr ? 0x400UL : 0UL;
 	sa.flags = SA_SIGINFO;
 	sa.restorer = 0;
 	sys(NR_rt_sigaction, SIGUSR2, &sa, 0, 8);
 	ran = 0;
 	lr_seen = 0;
 	sys(NR_kill, sys(NR_getpid, 0), SIGUSR2);
-	check(ran == 1 && lr_seen && lr_seen != (u64)my_restorer && (lr_seen & 0xfff) == 0 &&
+	check(ran == 1 && lr_seen && lr_seen != (u64)my_restorer && (lr_seen & 0xfff) == tramp_off &&
 	      ((u32 *)lr_seen)[0] == 0xd2801168 && ((u32 *)lr_seen)[1] == 0xd4000001,
-	      "no SA_RESTORER: handler returns to [sigpage] (mov x8, #139; svc #0)");
+	      "no SA_RESTORER: handler returns to [vdso]/[sigpage] (mov x8, #139; svc #0)");
 
-	/* mremap() of [sigpage]: the next handler returns to its new place */
+	/* mremap() of [vdso]/[sigpage]: the next handler returns to its new place */
 	pid = sys(NR_clone, SIGCHLD, 0, 0, 0, 0);
 	if (pid == 0) {
 		u64 to = sys(NR_mmap, 0, 4096, 0, 0x22, -1, 0);
-		long at = sys(NR_mremap, lr_seen, 4096, 4096, 3 /* MAYMOVE | FIXED */, to);
+		u64 page_base = lr_seen & ~0xfffUL;
+		long at = sys(NR_mremap, page_base, 4096, 4096, 3 /* MAYMOVE | FIXED */, to);
 
 		sys(NR_kill, sys(NR_getpid, 0), SIGUSR2);
-		sys(NR_exit_group, at == (long)to && lr_seen == to ? 0 : 1);
+		sys(NR_exit_group, at == (long)to && lr_seen == to + tramp_off ? 0 : 1);
 	}
 	st = -1;
 	w = sys(NR_wait4, pid, &st, 0, 0);
-	check(w == pid && st == 0, "mremap() of [sigpage]: handlers return to where it is now");
+	check(w == pid && st == 0, "mremap() of [vdso]/[sigpage]: handlers return to where it is now");
 
 	/* the heap and the stack: no execute permission, as on arm64 */
 	check(exec_data_status('h', 0, 0, 0) == SIGSEGV && exec_data_status('s', 0, 0, 0) == SIGSEGV,

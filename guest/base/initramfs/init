@@ -53,7 +53,7 @@ msg=/run/kw-overlay.msg
 mount -t devtmpfs devtmpfs /dev
 mount -t proc -o nosuid,nodev,noexec proc /proc
 mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
-mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run
+mount -t tmpfs -o nosuid,nodev,noatime,mode=755 tmpfs /run
 
 say() { echo "$*" >> $msg; }
 now() { date +%Y%m%d-%H%M%S; }
@@ -175,7 +175,7 @@ fi
 bylabel kwroot || base_shell "no distro image (no disk labelled kwroot)"
 dev=$found
 for t in $ft erofs ext4; do
-	mount -t "$t" -o ro "$dev" /kw/distro 2>/dev/null && { fstype=$t; break; }
+	mount -t "$t" -o ro,noatime "$dev" /kw/distro 2>/dev/null && { fstype=$t; break; }
 done
 [ -n "$fstype" ] || base_shell "the distro image $dev (LABEL=kwroot) does not mount as erofs or ext4"
 IFS= read -r name 2>/dev/null < /kw/distro/usr/lib/kw-distro
@@ -223,7 +223,7 @@ data_upper() {
 
 # root UPPER WORK: mount the overlay at /mnt.
 root() {
-	mount -t overlay overlay -o "lowerdir=/kw/layer:/kw/distro,upperdir=$1,workdir=$2,redirect_dir=off,index=off,xino=off,metacopy=off" /mnt
+	mount -t overlay overlay -o "noatime,lowerdir=/kw/layer:/kw/distro,upperdir=$1,workdir=$2,redirect_dir=off,index=off,xino=off,metacopy=off" /mnt
 }
 # Whether the merged root can boot: its /bin/sh runs (a broken shell or C
 # library shows up here), its init (kw-init, else /sbin/init) is
@@ -271,7 +271,7 @@ if [ -n "$upper" ]; then
 fi
 if [ -z "$ut" ]; then
 	ut=tmpfs
-	mount -t tmpfs -o mode=755 tmpfs /kw/tmp && mkdir /kw/tmp/upper /kw/tmp/work &&
+	mount -t tmpfs -o noatime,mode=755 tmpfs /kw/tmp && mkdir /kw/tmp/upper /kw/tmp/work &&
 		root /kw/tmp/upper /kw/tmp/work || base_shell "the overlay of the $name image could not be mounted (see dmesg)"
 	check || base_shell "the $name image cannot boot: $bad"
 fi
@@ -281,7 +281,7 @@ state
 mount -o remount,ro / || say "kw-overlay: cannot make the base root read-only"
 for m in dev proc sys run; do mount --move /$m /mnt/$m; done
 [ -z "$data" ] || mount --move /data /mnt/data
-mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /mnt/tmp
+mount -t tmpfs -o mode=1777,nosuid,nodev,noatime tmpfs /mnt/tmp
 mkdir -p /mnt/run/kw-lower
 if ! cd /mnt || ! pivot_root . run/kw-lower; then
 	cd /

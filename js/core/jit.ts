@@ -4,7 +4,7 @@
 // include/kw_emu.h and .agents/kwemu.md).
 //
 // A kernel whose kwemu is built with the tier (kernel/build.sh does so by
-// default) imports three functions from module "unkernel":
+// default) imports four functions from module "unkernel":
 //
 //   kw_host_jit_caps() -> u32        bit 0 available, bit 1 32-bit memory
 //                                    (the lowered vmlinux32.wasm), bit 2 eager
@@ -424,13 +424,14 @@ export class JitHost {
 		return { icount: Number(v.getBigUint64(Number(cpu) + KW_CPU_ICOUNT, true)), words };
 	}
 
-	/** The three `unkernel` imports. */
+	/** The four `unkernel` imports. */
 	imports(): Record<string, unknown> {
 		return {
 			kw_host_jit_caps: (): number => this.caps(),
 			kw_host_jit_compile: (ptr: bigint | number, len: bigint | number, slot: number, flags?: number): number =>
 				this.compile(ptr, len, slot, flags ?? 0),
 			kw_host_jit_free: (slot: number): void => this.free(slot),
+			kw_host_jit_mmu: (): number => 0,
 		};
 	}
 

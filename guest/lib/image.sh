@@ -70,6 +70,8 @@
 
 KW_EROFS_COMPRESS="${KW_EROFS_COMPRESS:-zstd,level=15}"
 KW_EROFS_OPTS="${KW_EROFS_OPTS:--C131072 -Efragments}"
+KW_EROFS_RAW_ZST="${KW_EROFS_RAW_ZST:-0}"
+KW_EROFS_RAW_ZST_LEVEL="${KW_EROFS_RAW_ZST_LEVEL:-19}"
 KW_EXT4_SLACK="${KW_EXT4_SLACK:-1}"
 KW_DISTRO_FORMATS="${KW_DISTRO_FORMATS:-erofs ext4}"
 KW_PREFETCH_WHOLE_MAX="${KW_PREFETCH_WHOLE_MAX:-16777216}"
@@ -104,7 +106,7 @@ distro_images() {
 	local tar="$distro_out/$name.tar" id uuid epoch fmt bin mzblocks=0
 	mkdir -p "$distro_out"
 	# Images of this distro only: an old one must not outlive a failed build.
-	rm -f "$distro_out/$name".{erofs,ext4,tar,debugfs,id,boot,warm}
+	rm -f "$distro_out/$name".{erofs,ext4,tar,debugfs,id,boot,warm} "$distro_out/$name-raw.erofs"{,.zst}
 	id=$(python3 "$guest/tools/mktree.py" "$stage" "$upstream" "$tar" --id "$prefix" \
 		--debugfs "$distro_out/$name.debugfs" "$@")
 	echo "image id: $id"
@@ -133,6 +135,9 @@ distro_images() {
 					{ echo "distro: $name.erofs is broken by its header" >&2; exit 1; }
 			fi
 			mv "$distro_out/$name.erofs.tmp" "$distro_out/$name.erofs"
+			if [ "${KW_EROFS_RAW_ZST:-0}" = 1 ]; then
+				distro_erofs_raw_zst "$name" "$stage" "$tar" "$uuid" "$epoch" "$id" "$bin"
+			fi
 			;;
 		ext4) distro_ext4 "$name" "$stage" "$uuid" "$epoch" ;;
 		*) echo "distro: unknown format $fmt (KW_DISTRO_FORMATS: erofs ext4)" >&2; exit 2 ;;
@@ -144,6 +149,37 @@ distro_images() {
 	echo "$id" > "$distro_out/$name.id"
 	echo "distro $name ($id):"
 	for fmt in $KW_DISTRO_FORMATS; do distro_report "$distro_out/$name.$fmt"; done
+	if [ "${KW_EROFS_RAW_ZST:-0}" = 1 ] && [ -f "$distro_out/$name-raw.erofs.zst" ]; then
+		awk -v n="$name-raw.erofs.zst" -v z="$(stat -c %s "$distro_out/$name-raw.erofs.zst")" \
+			'BEGIN { printf "  %-14s wire %6.1f MiB (uncompressed EROFS + whole-file zstd)\n", n, z / 1048576 }'
+	fi
+}
+
+# distro_erofs_raw_zst NAME STAGE TAR UUID EPOCH ID EROFS-BIN: build an
+# uncompressed EROFS image (zero guest decompression CPU tax when locally
+# mmapped by native hosts) and compress it whole-file with zstd into
+# $distro_out/NAME-raw.erofs.zst alongside the browser cluster-zstd NAME.erofs.
+distro_erofs_raw_zst() {
+	local name=$1 stage=$2 tar=$3 uuid=$4 epoch=$5 id=$6 bin=$7
+	local raw="$distro_out/$name-raw.erofs.tmp" zst="$distro_out/$name-raw.erofs.zst.tmp"
+	local mkfs=("$bin/mkfs.erofs" --quiet --tar=f -L kwroot -U "$uuid" -T "$epoch" --mkfs-time --preserve-mtime)
+	command -v zstd >/dev/null || { echo "distro: KW_EROFS_RAW_ZST=1 needs zstd" >&2; exit 1; }
+	rm -f "$raw" "$zst"
+	"${mkfs[@]}" "$raw" "$tar"
+	"$bin/fsck.erofs" "$raw" >/dev/null || { "$bin/fsck.erofs" "$raw"; exit 1; }
+	rm -rf "$raw.x"
+	"$bin/fsck.erofs" --extract="$raw.x" --no-preserve "$raw" >/dev/null
+	diff -r --no-dereference "$stage" "$raw.x" >&2 ||
+		{ echo "distro: $name-raw.erofs does not read back as $stage" >&2; exit 1; }
+	rm -rf "$raw.x"
+	if [ "${KW_DISTRO_HINT:-1}" != 0 ]; then
+		KW_DISTRO_TRACE=0 distro_hint "$raw" "$(cat "$stage/usr/lib/kw-distro" 2>/dev/null || echo "$name")" "$id" "$bin"
+		"$bin/fsck.erofs" "$raw" >/dev/null ||
+			{ echo "distro: $name-raw.erofs is broken by its header" >&2; exit 1; }
+	fi
+	zstd -"${KW_EROFS_RAW_ZST_LEVEL}" -T0 -q -f -o "$zst" "$raw"
+	rm -f "$raw"
+	mv "$zst" "$distro_out/$name-raw.erofs.zst"
 }
 
 # distro_erofs NAME TAR UUID EPOCH EROFS-BIN: $distro_out/NAME.erofs.tmp

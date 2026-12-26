@@ -484,11 +484,15 @@ static void isa_checks(void)
 
 		CHECK(pfr0 == want_pfr0, "ID_AA64PFR0_EL1 %#lx matches AT_HWCAP (want %#lx)", pfr0, want_pfr0);
 	}
-	CHECK(getauxval(AT_HWCAP2) == 0 && getauxval(29 /* AT_HWCAP3 */) == 0 && !getauxval(AT_SYSINFO_EHDR) &&
+	unsigned long vdso_ehdr = getauxval(AT_SYSINFO_EHDR);
+	int vdso_ok = !vdso_ehdr ||
+		      (*(const uint32_t *)vdso_ehdr == 0x464c457fU &&
+		       *(const uint16_t *)(vdso_ehdr + 18) == 183 /* EM_AARCH64 */);
+	CHECK(getauxval(AT_HWCAP2) == 0 && getauxval(29 /* AT_HWCAP3 */) == 0 && vdso_ok &&
 	      getauxval(AT_PLATFORM) && !strcmp((char *)getauxval(AT_PLATFORM), "aarch64") &&
 	      getauxval(51 /* AT_MINSIGSTKSZ */) == 4720,
-	      "auxv: HWCAP2 %#lx, HWCAP3 %#lx, no vDSO (%#lx), platform %s, MINSIGSTKSZ %lu (want 4720, as arm64 without SVE)",
-	      getauxval(AT_HWCAP2), getauxval(29), getauxval(AT_SYSINFO_EHDR),
+	      "auxv: HWCAP2 %#lx, HWCAP3 %#lx, vDSO %#lx (%s), platform %s, MINSIGSTKSZ %lu (want 4720, as arm64 without SVE)",
+	      getauxval(AT_HWCAP2), getauxval(29), vdso_ehdr, vdso_ehdr ? (vdso_ok ? "ELF ok" : "BAD") : "none",
 	      getauxval(AT_PLATFORM) ? (char *)getauxval(AT_PLATFORM) : "-", getauxval(51));
 
 	/* The rest of arm64's cpuinfo, for kwemu's MIDR_EL1 (0x000f0000). */
@@ -617,11 +621,19 @@ static void isa_checks(void)
 
 	/*
 	 * Return paths: musl's sigaction sets SA_RESTORER, so its handlers
-	 * return to sa_restorer; without it they return to [sigpage].
+	 * return to sa_restorer; without it they return to [vdso] (__kernel_rt_sigreturn)
+	 * or [sigpage] (when kw.vdso=0).
 	 */
-	unsigned long sp_start = 0, sp_end = 0;
+	unsigned long sp_start = 0, sp_end = 0, sp_tramp = 0;
 	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 }, kold;
 	int have_map = find_map("[sigpage]", &sp_start, &sp_end);
+	if (have_map) {
+		sp_tramp = sp_start;
+	} else {
+		have_map = find_map("[vdso]", &sp_start, &sp_end);
+		if (have_map)
+			sp_tramp = sp_start + 0x400;
+	}
 	fr_ran = 0;
 	fr_lr = 0;
 	syscall(SYS_rt_sigaction, SIGUSR2, &ksa, &kold, 8);
@@ -632,9 +644,9 @@ static void isa_checks(void)
 	sigaction(SIGUSR2, &sa, &osa);
 	kill(getpid(), SIGUSR2);
 	sigaction(SIGUSR2, &osa, NULL);
-	CHECK(have_map && fr_ran == 2 && lr_sigpage == sp_start && fr_lr && (fr_lr < sp_start || fr_lr >= sp_end),
-	      "signal return: without SA_RESTORER to [sigpage] %#lx (lr %#lx), with it (musl) to %#lx",
-	      sp_start, lr_sigpage, fr_lr);
+	CHECK(have_map && fr_ran == 2 && lr_sigpage == sp_tramp && fr_lr && (fr_lr < sp_start || fr_lr >= sp_end),
+	      "signal return: without SA_RESTORER to sigtramp %#lx (lr %#lx), with it (musl) to %#lx",
+	      sp_tramp, lr_sigpage, fr_lr);
 
 	/* No vDSO: clock_gettime is a system call, and time goes on. */
 	struct timespec t0, t1;
@@ -2535,10 +2547,17 @@ static void pt_poke_checks(void)
  */
 static void pt_sigpage_checks(void)
 {
-	unsigned long start = 0, end = 0;
+	unsigned long start = 0, end = 0, tramp = 0;
 	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 };
 	int have = find_map("[sigpage]", &start, &end), poked = 0, hit = 0, back = 0, rc;
-	const volatile uint32_t *page = (const uint32_t *)start;
+	if (have) {
+		tramp = start;
+	} else {
+		have = find_map("[vdso]", &start, &end);
+		if (have)
+			tramp = start + 0x400;
+	}
+	const volatile uint32_t *page = (const uint32_t *)tramp;
 	uint32_t want[2] = { 0xd2801168, 0xd4000001 }, orig = 0;	/* mov x8, #139; svc #0 */
 	int shared_ok;
 	struct pt_gpr g;
@@ -2551,27 +2570,27 @@ static void pt_sigpage_checks(void)
 		raise(SIGSTOP);
 		syscall(SYS_kill, getpid(), SIGUSR2);
 		syscall(SYS_kill, getpid(), SIGUSR2);
-		_exit(fr_ran == 2 && fr_lr == start ? 0 : 1);
+		_exit(fr_ran == 2 && fr_lr == tramp ? 0 : 1);
 	}
 	if (pid < 0) {
-		CHECK(0, "ptrace [sigpage]: no page or no child");
+		CHECK(0, "ptrace [sigpage]/[vdso]: no page or no child");
 		return;
 	}
 	if (pt_wait(pid) == SIGSTOP) {
-		orig = pt_peek32(pid, start);
-		poked = pt_poke32(pid, start, PT_BRK(9)) == 0;
+		orig = pt_peek32(pid, tramp);
+		poked = pt_poke32(pid, tramp, PT_BRK(9)) == 0;
 	}
 	/* Other processes' page: mapped here, untouched. */
 	shared_ok = page[0] == want[0] && page[1] == want[1];
 	if (poked && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 && pt_cont(PTRACE_CONT, pid, SIGUSR2) == SIGTRAP &&
 	    pt_regset(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g))
-		hit = g.pc == start;
+		hit = g.pc == tramp;
 	if (hit)
-		back = pt_poke32(pid, start, orig) == 0 && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 &&
+		back = pt_poke32(pid, tramp, orig) == 0 && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 &&
 		       ptrace(PTRACE_CONT, pid, 0, (void *)(long)SIGUSR2) == 0;
 	rc = pt_reap(pid, !back);
 	CHECK(orig == want[0] && poked && shared_ok && hit && back && rc == 0,
-	      "ptrace [sigpage]: BRK written %s, not in other processes %s, trapped at the handler's return %s, child %#x",
+	      "ptrace [sigpage]/[vdso]: BRK written %s, not in other processes %s, trapped at the handler's return %s, child %#x",
 	      poked ? "ok" : "BAD", shared_ok ? "ok" : "BAD", hit ? "ok" : "BAD", rc);
 }
 
