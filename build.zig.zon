@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .kwemu = .{
-            .url = "https://github.com/nanocell-labs/kwemu/archive/111a670f4b493672e4b0cefa9fc9f9c034603964.tar.gz",
-            .hash = "kwemu-0.0.0-0sCIFLlUTACkJuT--y5EwdAm0HEL8KSRjbfsSjJHF_nh",
+            .url = "https://github.com/nanocell-labs/kwemu/archive/8e65936b6c3fb63f118e1ad2df636f06eb2afd95.tar.gz",
+            .hash = "kwemu-0.0.0-0sCIFBhlTAD2gURePS_mgSR40vZVIPFTOHFhsdZlW1S7",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "include", "test" },
