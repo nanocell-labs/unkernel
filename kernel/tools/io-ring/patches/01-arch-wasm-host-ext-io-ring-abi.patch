@@ -1,0 +1,1058 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 11:23:57 +0000
+Subject: [PATCH] arch/wasm: add zero-import host_ext control channel, io_ring
+ ABI, DAX reserve, and ELF Build-ID notifier
+
+Add the shared-memory io_ring ABI (arch/wasm/include/asm/kw_io_ring.h),
+WASM_IRQ_IO_RING (IRQ 15), and the extensible host control channel
+(arch/wasm/include/asm/kw_host_ext.h, arch/wasm/kernel/host_ext.c)
+multiplexed over the existing unkernel.wasm_driver_accel_op() import.
+
+This adds zero new mandatory Wasm imports and keeps KW_ABI_VERSION at 9:
+hosts that do not advertise KWACCEL_CAP_IO_RING, KWACCEL_CAP_ELF_BUILDID,
+or KWACCEL_CAP_DAX_RO in KWACCEL_OP_QUERY (including js/core/kernel.ts and
+unmodified nanocell-os hosts) return -EOPNOTSUPP or clear capability bits
+at boot and incur zero runtime overhead.
+
+Also reserves an optional host-advertised read-only DAX aperture in
+setup_arch() before paging_init() when KWACCEL_CAP_DAX_RO is present, and
+provides an ELF64 AArch64 PT_NOTE NT_GNU_BUILD_ID + PIE load_bias parser
+for execve/mmap(PROT_EXEC) AOT pack binding.
+---
+ arch/wasm/include/asm/irq.h         |   1 +
+ arch/wasm/include/asm/kw_host_ext.h | 164 +++++++++
+ arch/wasm/include/asm/kw_io_ring.h  | 281 +++++++++++++++
+ arch/wasm/kernel/Makefile           |   1 +
+ arch/wasm/kernel/host_ext.c         | 524 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/setup.c            |   2 +
+ 6 files changed, 973 insertions(+)
+ create mode 100644 arch/wasm/include/asm/kw_host_ext.h
+ create mode 100644 arch/wasm/include/asm/kw_io_ring.h
+ create mode 100644 arch/wasm/kernel/host_ext.c
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -20,6 +20,7 @@
+ #define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
+ #define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
+ #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
++#define WASM_IRQ_IO_RING		15	/* host: shared-memory io_ring completions ready */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/include/asm/kw_host_ext.h b/arch/wasm/include/asm/kw_host_ext.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kw_host_ext.h
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Zero-new-import extensible host control ABI multiplexed over the existing
++ * unkernel.wasm_driver_accel_op(struct kwaccel_desc *) import.
++ *
++ * Copyright (C) 2026 Nanocell Labs
++ */
++
++#ifndef _ASM_WASM_KW_HOST_EXT_H
++#define _ASM_WASM_KW_HOST_EXT_H
++
++#include <linux/build_bug.h>
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++struct mm_struct;
++
++/* Existing kwaccel ABI v1 descriptor version (drivers/misc/kwaccel.c & accel.rs). */
++#define KW_HOST_EXT_ABI_VERSION		1U
++
++/* Existing query opcode & extended capability bits in kwaccel_desc.out_caps. */
++#define KW_HOST_EXT_OP_QUERY		0x00U
++#define KWACCEL_CAP_IO_RING		(1ULL << 16)	/* shared-mem SQ/CQ I/O rings */
++#define KWACCEL_CAP_ELF_BUILDID		(1ULL << 17)	/* execve/mmap ELF Build-ID notify */
++#define KWACCEL_CAP_DAX_RO		(1ULL << 18)	/* zero-double-cache DAX RO window */
++
++/* Shared-memory io_ring control opcodes (multiplexed over wasm_driver_accel_op). */
++#define KWACCEL_OP_IORING_REGISTER	0x40U
++#define KWACCEL_OP_IORING_KICK		0x41U
++#define KWACCEL_OP_IORING_UNREGISTER	0x42U
++
++/* ELF Build-ID execve / mmap(PROT_EXEC) notification opcodes. */
++#define KWACCEL_OP_ELF_MAP_NOTIFY	0x50U
++#define KWACCEL_OP_ELF_UNMAP_NOTIFY	0x51U
++
++/* Zero-double-cache DAX RO control opcodes. */
++#define KWACCEL_OP_DAX_INFO		0x60U
++#define KWACCEL_OP_DAX_BIND_BLK		0x61U
++#define KWACCEL_OP_DAX_MAP		0x62U
++#define KWACCEL_OP_DAX_UNMAP		0x63U
++
++/* Standard io_ring ring_id conventions. */
++#define KW_IO_RING_ID_BLOCK		0U
++#define KW_IO_RING_ID_NET		1U
++#define KW_IO_RING_ID_VSOCK		2U
++#define KW_IO_RING_ID_SMP_BASE		16U
++
++/*
++ * Exact 112-byte wire mirror of struct kwaccel_desc (drivers/misc/kwaccel.c &
++ * nanocell-os/src/wasm_os/accel.rs). Zero implicit padding, little-endian.
++ */
++struct kw_host_ext_desc {
++	u32 abi_version;	/*   0: KW_HOST_EXT_ABI_VERSION (1) */
++	u32 opcode;		/*   4: KWACCEL_OP_* */
++	u32 flags;		/*   8: 0 */
++	u32 handle;		/*  12: ring_id / fd_id / blk_dev / slot */
++	u64 in_sg_addr;		/*  16: guest linear address / file_off */
++	u32 in_sg_count;	/*  24: 0 */
++	u32 in_len;		/*  28: byte length */
++	u64 out_sg_addr;	/*  32: guest linear output struct address */
++	u32 out_sg_count;	/*  40: 0 */
++	u32 out_cap;		/*  44: output capacity bytes */
++	u64 key_addr;		/*  48 */
++	u32 key_len;		/*  56 */
++	u32 nonce_len;		/*  60 */
++	u64 nonce_addr;		/*  64 */
++	u64 aad_addr;		/*  72 */
++	u32 aad_len;		/*  80 */
++	u32 tag_len;		/*  84 */
++	u64 tag_addr;		/*  88 */
++	u32 out_len;		/*  96: host->guest output len / fd_id / drained */
++	s32 param;		/* 100: features / kick_flags / slot_or_auto */
++	u64 out_caps;		/* 104: host->guest caps / linear_addr / direct_base */
++};
++
++#define KW_ELF_NOTIFY_MAGIC		0x4B57454CU	/* "KWEL" */
++#define KW_ELF_NOTIFY_VERSION		1U
++#define KW_ELF_BUILD_ID_MAX		64U
++
++enum kw_elf_notify_kind {
++	KW_ELF_EV_EXEC_MAP		= 1U,
++	KW_ELF_EV_MMAP_EXEC		= 2U,
++	KW_ELF_EV_UNMAP_OR_SMC		= 3U,
++	KW_ELF_EV_MM_EXIT		= 4U,
++};
++
++#define KW_ELF_NOTIFY_F_PIE		(1U << 0)
++#define KW_ELF_NOTIFY_F_HAS_BUILD_ID	(1U << 1)
++#define KW_ELF_NOTIFY_F_MAIN_EXE	(1U << 2)
++
++struct kw_elf_notify_event {
++	u32 magic;			/*   0: KW_ELF_NOTIFY_MAGIC */
++	u32 version;			/*   4: KW_ELF_NOTIFY_VERSION (1) */
++	u32 event_kind;			/*   8: enum kw_elf_notify_kind */
++	u16 elf_type;			/*  12: ET_EXEC (2) or ET_DYN (3) */
++	u8  build_id_len;		/*  14: 0..64 */
++	u8  flags;			/*  15: KW_ELF_NOTIFY_F_* */
++	u64 mm_pgd;			/*  16: __pa(mm->pgd) */
++	u64 load_bias;			/*  24: PIE relocation bias ($g_elf_base) */
++	u64 text_start;			/*  32: runtime VA start of RO+EXEC segment */
++	u64 text_len;			/*  40: byte length of RO+EXEC segment */
++	u64 file_offset;		/*  48: ELF file offset at text_start */
++	u32 pid;			/*  56: current->tgid */
++	u32 _reserved;			/*  60: 0 */
++	u8  build_id[KW_ELF_BUILD_ID_MAX]; /* 64..128 */
++};
++
++#define KWDAX_SLOT_AUTO			0xFFFFFFFFU
++#define KWDAX_F_ZERO_COPY		(1U << 0)
++#define KWDAX_F_DIRECT_FLAT		(1U << 1)
++
++struct kwdax_info {
++	u64 base_addr;			/*  0: linear address of DAX aperture */
++	u64 aperture_bytes;		/*  8: total virtual aperture size */
++	u32 slot_bytes;			/* 16: fixed slot size (pow2) */
++	u32 page_size;			/* 20: host OS page size */
++	u32 flags;			/* 24: KWDAX_F_* */
++	u32 reserved;			/* 28: 0 */
++};
++
++static_assert(sizeof(struct kw_host_ext_desc) == 112);
++static_assert(offsetof(struct kw_host_ext_desc, out_caps) == 104);
++static_assert(sizeof(struct kw_elf_notify_event) == 128);
++static_assert(offsetof(struct kw_elf_notify_event, build_id) == 64);
++static_assert(sizeof(struct kwdax_info) == 32);
++static_assert(offsetof(struct kwdax_info, flags) == 24);
++
++/* Cached host extension capability mask (probed at boot & on snapshot restore). */
++extern u64 kw_host_ext_cap_mask;
++
++static __always_inline u64 kw_host_ext_caps(void)
++{
++	return READ_ONCE(kw_host_ext_cap_mask);
++}
++
++static __always_inline bool kw_host_ext_has_cap(u64 cap)
++{
++	return (READ_ONCE(kw_host_ext_cap_mask) & cap) != 0;
++}
++
++/* Early boot probe + optional DAX aperture memblock_reserve(). */
++void __init kw_host_ext_setup_early(void);
++
++/* Shared-memory io_ring control helpers (0 new Wasm imports). */
++int kw_io_ring_register(u64 ring_phys, u32 ring_bytes, u32 ring_id, u32 features);
++int kw_io_ring_kick(u32 ring_id, u32 flags);
++int kw_io_ring_unregister(u32 ring_id);
++
++/* Zero-double-cache DAX RO control helpers (0 new Wasm imports). */
++int kw_dax_get_info(struct kwdax_info *info);
++int kw_dax_bind_blk(u32 blk_dev, u32 *fd_id_out, u64 *direct_base_out);
++int kw_dax_map(u32 slot, u32 fd_id, u64 file_off, u32 len, u64 *linear_addr_out);
++int kw_dax_unmap(u32 slot);
++
++/* ELF Build-ID host notification hooks (fast-skipped when cap absent). */
++void kw_elf_notify_exec(struct mm_struct *mm);
++void kw_elf_notify_mmap(struct mm_struct *mm, unsigned int fd,
++			unsigned long mapped_va, unsigned long len,
++			unsigned long off);
++void kw_elf_notify_unmap(struct mm_struct *mm, unsigned long start,
++			 unsigned long len);
++void kw_elf_notify_mm_exit(struct mm_struct *mm);
++
++#endif /* _ASM_WASM_KW_HOST_EXT_H */
+diff --git a/arch/wasm/include/asm/kw_io_ring.h b/arch/wasm/include/asm/kw_io_ring.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kw_io_ring.h
+@@ -0,0 +1,281 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Shared-memory lock-free SPSC I/O ring ABI v1 between the unkernel Wasm Linux
++ * guest and the host runtime (Block / Net / Vsock).
++ *
++ * Copyright (C) 2026 Nanocell Labs
++ *
++ * Byte-for-byte mirror of kernel/tools/io-ring/IO_RING_ABI.h and
++ * nanocell-os/src/wasm_os/io_ring.rs.
++ */
++
++#ifndef _ASM_WASM_KW_IO_RING_H
++#define _ASM_WASM_KW_IO_RING_H
++
++#include <linux/build_bug.h>
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++#define KW_IO_RING_INLINE static inline __attribute__((unused))
++
++/* Ring identification, version, and geometry bounds. */
++#define KW_IO_RING_MAGIC		0x4B574952U	/* "KWIR" */
++#define KW_IO_RING_ABI_VERSION		1U
++#define KW_IO_RING_CACHE_LINE		128U		/* covers 64 B & 128 B */
++#define KW_IO_RING_MIN_CAP		64U
++#define KW_IO_RING_MAX_CAP		256U
++#define KW_IO_RING_MAX_BATCH		64U
++#define KW_IO_RING_CTRL_BYTES		640U
++
++/* Fixed protocol constants shared with kwblk / kwnet / kwvsock. */
++#define KW_IO_RING_MAX_IO_BYTES		(16U << 20)
++#define KW_IO_RING_MAX_PACKET_BYTES	65560U
++#define KW_IO_RING_VSOCK_HDR_BYTES	44U
++
++/* Negotiated feature bits in kw_io_ring_hdr.features. */
++#define KW_IO_RING_F_BLOCK		(1U << 0)
++#define KW_IO_RING_F_NET		(1U << 1)
++#define KW_IO_RING_F_VSOCK		(1U << 2)
++#define KW_IO_RING_F_IRQ_SUPPRESS	(1U << 3)
++
++/* Lock-free wakeup & adaptive event_idx suppression flags (Dekker SeqCst). */
++#define RING_F_HOST_POLLING		(1U << 0)
++#define RING_F_GUEST_NEED_IRQ		(1U << 1)
++#define RING_F_EVENT_IDX		(1U << 2)
++
++/* Unified SQE opcodes (u8). */
++enum kw_io_ring_opcode {
++	KW_IORING_OP_NOP		= 0x00,
++
++	/* Block I/O (dev_id = 0: wda, 1: wdb, ...) */
++	KW_IORING_OP_BLK_READ		= 0x10,
++	KW_IORING_OP_BLK_WRITE		= 0x11,
++	KW_IORING_OP_BLK_FLUSH		= 0x12,
++	KW_IORING_OP_BLK_DISCARD	= 0x13,
++	KW_IORING_OP_BLK_WRITE_ZEROES	= 0x14,
++
++	/* Network (Ethernet frames via SLiRP NAT) */
++	KW_IORING_OP_NET_TX_FRAME	= 0x20,
++	KW_IORING_OP_NET_RX_BUF		= 0x21,
++
++	/* AF_VSOCK (44-byte virtio_vsock_hdr + payload) */
++	KW_IORING_OP_VSOCK_TX_PKT	= 0x30,
++	KW_IORING_OP_VSOCK_RX_BUF	= 0x31,
++};
++
++/* Per-SQE flags (u8). */
++#define KW_IORING_SQE_F_NONE		0x00U
++#define KW_IORING_SQE_F_OFFSET_SECTORS	(1U << 0)
++#define KW_IORING_SQE_F_SKIP_CQE_ON_OK	(1U << 1)
++#define KW_IORING_SQE_F_DRAIN		(1U << 2)
++
++/* Per-CQE flags (u32). */
++#define KW_IORING_CQE_F_NONE		0x00000000U
++#define KW_IORING_CQE_F_MORE		(1U << 0)
++#define KW_IORING_CQE_F_ZERO_FILLED	(1U << 1)
++#define KW_IORING_CQE_F_SUBSYS_BLK	(1U << 8)
++#define KW_IORING_CQE_F_SUBSYS_NET	(1U << 9)
++#define KW_IORING_CQE_F_SUBSYS_VSOCK	(1U << 10)
++
++/* Standard Linux negated errnos returned in kw_io_cqe.res. */
++#define KW_IORING_EIO			5
++#define KW_IORING_EAGAIN		11
++#define KW_IORING_EFAULT		14
++#define KW_IORING_ENODEV		19
++#define KW_IORING_EINVAL		22
++#define KW_IORING_ENOSPC		28
++#define KW_IORING_EROFS			30
++#define KW_IORING_EMSGSIZE		90
++#define KW_IORING_EOPNOTSUPP		95
++
++struct kw_io_ring_hdr {
++	u32 magic;			/*   0 */
++	u32 version;			/*   4 */
++	u32 sq_cap;			/*   8 */
++	u32 cq_cap;			/*  12 */
++	u32 sq_mask;			/*  16 */
++	u32 cq_mask;			/*  20 */
++	u32 sq_off;			/*  24 */
++	u32 cq_off;			/*  28 */
++	u32 region_bytes;		/*  32 */
++	u32 features;			/*  36 */
++	u8  _pad0[88];			/*  40 */
++};
++
++struct kw_io_sq_ring {
++	/* Cache Line 1 (offset 128..256): guest-written producer state */
++	u32 tail;			/*   0 */
++	u32 kicks;			/*   4 */
++	u32 kicks_suppressed;		/*   8 */
++	u32 _reserved_prod;		/*  12 */
++	u8  _pad_prod[112];		/*  16 */
++
++	/* Cache Line 2 (offset 256..384): host-written consumer state */
++	u32 head;			/* 128 */
++	u32 flags;			/* 132 */
++	u32 dropped;			/* 136 */
++	u32 _reserved_cons;		/* 140 */
++	u8  _pad_cons[112];		/* 144 */
++};
++
++struct kw_io_cq_ring {
++	/* Cache Line 3 (offset 384..512): host-written producer state */
++	u32 tail;			/*   0 */
++	u32 overflow;			/*   4 */
++	u32 irqs_raised;		/*   8 */
++	u32 irqs_suppressed;		/*  12 */
++	u8  _pad_prod[112];		/*  16 */
++
++	/* Cache Line 4 (offset 512..640): guest-written consumer state */
++	u32 head;			/* 128 */
++	u32 flags;			/* 132 */
++	u32 event_idx;			/* 136 (ctrl+520) */
++	u32 _reserved_cons1;		/* 140 */
++	u8  _pad_cons[112];		/* 144 */
++};
++
++struct kw_io_ring_ctrl {
++	struct kw_io_ring_hdr hdr;	/*   0..128 */
++	struct kw_io_sq_ring  sq;	/* 128..384 */
++	struct kw_io_cq_ring  cq;	/* 384..640 */
++};
++
++struct kw_io_sqe {
++	u8  opcode;			/*  0 */
++	u8  flags;			/*  1 */
++	u16 dev_id;			/*  2 */
++	u32 len;			/*  4 */
++	u64 user_data;			/*  8 */
++	u64 guest_addr;			/* 16 */
++	u64 offset_or_port;		/* 24 */
++};
++
++struct kw_io_cqe {
++	u64 user_data;			/*  0 */
++	s32 res;			/*  8 */
++	u32 flags;			/* 12 */
++};
++
++static_assert(sizeof(struct kw_io_ring_hdr) == 128);
++static_assert(sizeof(struct kw_io_sq_ring) == 256);
++static_assert(sizeof(struct kw_io_cq_ring) == 256);
++static_assert(sizeof(struct kw_io_ring_ctrl) == 640);
++static_assert(sizeof(struct kw_io_sqe) == 32);
++static_assert(sizeof(struct kw_io_cqe) == 16);
++static_assert(offsetof(struct kw_io_ring_ctrl, cq) +
++	      offsetof(struct kw_io_cq_ring, event_idx) == 520);
++static_assert(offsetof(struct kw_io_sqe, offset_or_port) == 24);
++static_assert(offsetof(struct kw_io_cqe, flags) == 12);
++
++KW_IO_RING_INLINE u32 kw_io_ring_sq_offset(void)
++{
++	return KW_IO_RING_CTRL_BYTES;
++}
++
++KW_IO_RING_INLINE u32 kw_io_ring_cq_offset(u32 sq_cap)
++{
++	u32 raw = KW_IO_RING_CTRL_BYTES + sq_cap * (u32)sizeof(struct kw_io_sqe);
++
++	return (raw + (KW_IO_RING_CACHE_LINE - 1U)) & ~(KW_IO_RING_CACHE_LINE - 1U);
++}
++
++KW_IO_RING_INLINE u32 kw_io_ring_region_size(u32 sq_cap, u32 cq_cap)
++{
++	u32 raw = kw_io_ring_cq_offset(sq_cap) +
++		  cq_cap * (u32)sizeof(struct kw_io_cqe);
++
++	return (raw + (KW_IO_RING_CACHE_LINE - 1U)) & ~(KW_IO_RING_CACHE_LINE - 1U);
++}
++
++KW_IO_RING_INLINE struct kw_io_sqe *kw_io_ring_sqes(struct kw_io_ring_ctrl *ctrl)
++{
++	return (struct kw_io_sqe *)((u8 *)ctrl + ctrl->hdr.sq_off);
++}
++
++KW_IO_RING_INLINE struct kw_io_cqe *kw_io_ring_cqes(struct kw_io_ring_ctrl *ctrl)
++{
++	return (struct kw_io_cqe *)((u8 *)ctrl + ctrl->hdr.cq_off);
++}
++
++KW_IO_RING_INLINE int kw_io_ring_init_ctrl(struct kw_io_ring_ctrl *ctrl,
++					   u32 sq_cap, u32 cq_cap, u32 features)
++{
++	if (sq_cap < KW_IO_RING_MIN_CAP || sq_cap > KW_IO_RING_MAX_CAP ||
++	    (sq_cap & (sq_cap - 1U)) != 0U)
++		return -KW_IORING_EINVAL;
++	if (cq_cap < KW_IO_RING_MIN_CAP || cq_cap > KW_IO_RING_MAX_CAP ||
++	    (cq_cap & (cq_cap - 1U)) != 0U)
++		return -KW_IORING_EINVAL;
++
++	ctrl->hdr.magic = KW_IO_RING_MAGIC;
++	ctrl->hdr.version = KW_IO_RING_ABI_VERSION;
++	ctrl->hdr.sq_cap = sq_cap;
++	ctrl->hdr.cq_cap = cq_cap;
++	ctrl->hdr.sq_mask = sq_cap - 1U;
++	ctrl->hdr.cq_mask = cq_cap - 1U;
++	ctrl->hdr.sq_off = kw_io_ring_sq_offset();
++	ctrl->hdr.cq_off = kw_io_ring_cq_offset(sq_cap);
++	ctrl->hdr.region_bytes = kw_io_ring_region_size(sq_cap, cq_cap);
++	ctrl->hdr.features = features;
++	return 0;
++}
++
++KW_IO_RING_INLINE bool kw_io_ring_submit_need_kick(struct kw_io_ring_ctrl *ctrl,
++						   u32 new_tail)
++{
++	u32 hflags;
++
++	__atomic_store_n(&ctrl->sq.tail, new_tail, __ATOMIC_RELEASE);
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	hflags = __atomic_load_n(&ctrl->sq.flags, __ATOMIC_ACQUIRE);
++	if (hflags & RING_F_HOST_POLLING) {
++		ctrl->sq.kicks_suppressed++;
++		return false;
++	}
++	ctrl->sq.kicks++;
++	return true;
++}
++
++KW_IO_RING_INLINE bool kw_io_ring_cq_arm_irq(struct kw_io_ring_ctrl *ctrl,
++					     u32 local_cq_head)
++{
++	u32 cq_tail;
++
++	__atomic_store_n(&ctrl->cq.flags, RING_F_GUEST_NEED_IRQ, __ATOMIC_RELEASE);
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	cq_tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++	if (cq_tail != local_cq_head) {
++		__atomic_store_n(&ctrl->cq.flags, 0U, __ATOMIC_RELEASE);
++		return false;
++	}
++	return true;
++}
++
++KW_IO_RING_INLINE bool kw_io_ring_vring_need_event(u32 event_idx,
++						   u32 new_idx, u32 old_idx)
++{
++	return (u32)(new_idx - event_idx - 1U) < (u32)(new_idx - old_idx);
++}
++
++KW_IO_RING_INLINE bool kw_io_ring_cq_arm_event_idx(struct kw_io_ring_ctrl *ctrl,
++						   u32 local_cq_head,
++						   u32 event_idx)
++{
++	u32 cq_tail, avail, needed;
++
++	__atomic_store_n(&ctrl->cq.event_idx, event_idx, __ATOMIC_RELEASE);
++	__atomic_store_n(&ctrl->cq.flags,
++			 RING_F_GUEST_NEED_IRQ | RING_F_EVENT_IDX,
++			 __ATOMIC_RELEASE);
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	cq_tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++	avail = (u32)(cq_tail - local_cq_head);
++	needed = (u32)(event_idx - local_cq_head);
++	if (needed >= ctrl->hdr.cq_cap || avail > needed) {
++		__atomic_store_n(&ctrl->cq.flags, 0U, __ATOMIC_RELEASE);
++		return false;
++	}
++	return true;
++}
++
++#endif /* _ASM_WASM_KW_IO_RING_H */
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -5,6 +5,7 @@ extra-y += vmlinux.lds
+ obj-y += cpu.o
+ obj-y += entry.o
+ obj-y += head.o
++obj-y += host_ext.o
+ obj-y += irq.o
+ obj-y += irqflags.o
+ obj-$(CONFIG_KW_PARK) += park.o
+diff --git a/arch/wasm/kernel/host_ext.c b/arch/wasm/kernel/host_ext.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/host_ext.c
+@@ -0,0 +1,524 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Extensible zero-new-import host control channel for unkernel.
++ *
++ * Copyright (C) 2026 Nanocell Labs
++ *
++ * Multiplexes optional host subsystems (shared-memory io_ring control,
++ * execve/mmap ELF Build-ID AOT notification, and read-only DAX aperture
++ * management) over the existing unkernel.wasm_driver_accel_op() import so
++ * hosts without these features boot cleanly with zero missing imports and
++ * zero runtime overhead.
++ */
++
++#include <linux/align.h>
++#include <linux/elf.h>
++#include <linux/errno.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hardirq.h>
++#include <linux/init.h>
++#include <linux/kw_park.h>
++#include <linux/log2.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/mmap_lock.h>
++#include <linux/notifier.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <asm/kw_host_ext.h>
++#include <asm/page.h>
++#include <asm/wasm.h>
++
++extern unsigned long memory_start;
++extern unsigned long memory_end;
++
++/* Existing import shared with drivers/misc/kwaccel.c (0 new Wasm imports). */
++int wasm_driver_accel_op(struct kw_host_ext_desc *desc)
++	__unkernel_import(wasm_driver_accel_op);
++
++u64 kw_host_ext_cap_mask;
++
++static struct kwdax_info kw_dax_boot_info;
++static bool kw_dax_boot_valid;
++
++static u64 kw_host_ext_probe_caps(void)
++{
++	struct kw_host_ext_desc q = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KW_HOST_EXT_OP_QUERY,
++	};
++	int rc = wasm_driver_accel_op(&q);
++
++	if (rc < 0)
++		return 0;
++	return q.out_caps;
++}
++
++static int kw_dax_query_raw(struct kwdax_info *info)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_DAX_INFO,
++		.out_sg_addr = (u64)(unsigned long)info,
++		.out_cap = sizeof(*info),
++	};
++
++	memset(info, 0, sizeof(*info));
++	return wasm_driver_accel_op(&d);
++}
++
++static bool kw_dax_info_valid(const struct kwdax_info *info)
++{
++	if (!info->aperture_bytes || !info->slot_bytes || !info->page_size)
++		return false;
++	if (!is_power_of_2(info->slot_bytes) || !is_power_of_2(info->page_size))
++		return false;
++	if (info->slot_bytes < info->page_size || info->slot_bytes < PAGE_SIZE)
++		return false;
++	if (info->aperture_bytes < info->slot_bytes ||
++	    (info->aperture_bytes & (info->slot_bytes - 1)))
++		return false;
++	if (info->base_addr & (info->page_size - 1))
++		return false;
++	if (info->base_addr + info->aperture_bytes < info->base_addr)
++		return false;
++	return true;
++}
++
++/*
++ * Called from setup_arch() before paging_init(): caches host extension caps
++ * and reserves any host-advertised read-only DAX aperture inside memory 0 so
++ * the buddy allocator never allocates overlapping guest pages.
++ */
++void __init kw_host_ext_setup_early(void)
++{
++	struct kwdax_info info;
++	u64 caps = kw_host_ext_probe_caps();
++
++	WRITE_ONCE(kw_host_ext_cap_mask, caps);
++
++	if (!(caps & KWACCEL_CAP_DAX_RO))
++		return;
++	if (kw_dax_query_raw(&info) < 0 || !kw_dax_info_valid(&info))
++		return;
++
++	if (info.base_addr >= memory_start &&
++	    info.base_addr + info.aperture_bytes <= memory_end) {
++		memblock_reserve(info.base_addr, info.aperture_bytes);
++		kw_dax_boot_info = info;
++		kw_dax_boot_valid = true;
++		pr_info("kw_host_ext: reserved DAX RO aperture [%#llx, %#llx) (%llu MiB, %u KiB slots)\n",
++			info.base_addr, info.base_addr + info.aperture_bytes,
++			info.aperture_bytes >> 20, info.slot_bytes >> 10);
++	}
++}
++
++#ifdef CONFIG_KW_PARK
++static int kw_host_ext_restored(struct notifier_block *nb,
++				unsigned long action, void *data)
++{
++	WRITE_ONCE(kw_host_ext_cap_mask, kw_host_ext_probe_caps());
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kw_host_ext_restore_nb = {
++	.notifier_call = kw_host_ext_restored,
++	.priority = 100,	/* refresh caps before kwblk/kwnet/kwvsock notifiers */
++};
++
++static int __init kw_host_ext_init(void)
++{
++	kw_park_register_restore_notifier(&kw_host_ext_restore_nb);
++	return 0;
++}
++subsys_initcall(kw_host_ext_init);
++#endif
++
++/* --------------------------------------------------------------------------
++ * Shared-memory io_ring control helpers (0 new Wasm imports)
++ * -------------------------------------------------------------------------- */
++
++int kw_io_ring_register(u64 ring_phys, u32 ring_bytes, u32 ring_id, u32 features)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_IORING_REGISTER,
++		.handle = ring_id,
++		.in_sg_addr = ring_phys,
++		.in_len = ring_bytes,
++		.param = (s32)features,
++	};
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		return -EOPNOTSUPP;
++	return wasm_driver_accel_op(&d);
++}
++
++int kw_io_ring_kick(u32 ring_id, u32 flags)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_IORING_KICK,
++		.handle = ring_id,
++		.param = (s32)flags,
++	};
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		return -EOPNOTSUPP;
++	rc = wasm_driver_accel_op(&d);
++	if (rc < 0)
++		return rc;
++	return d.out_len ? (int)d.out_len : rc;
++}
++
++int kw_io_ring_unregister(u32 ring_id)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_IORING_UNREGISTER,
++		.handle = ring_id,
++	};
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		return -EOPNOTSUPP;
++	return wasm_driver_accel_op(&d);
++}
++
++/* --------------------------------------------------------------------------
++ * Zero-double-cache DAX RO control helpers (0 new Wasm imports)
++ * -------------------------------------------------------------------------- */
++
++int kw_dax_get_info(struct kwdax_info *info)
++{
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO))
++		return -EOPNOTSUPP;
++	if (kw_dax_boot_valid) {
++		*info = kw_dax_boot_info;
++		return 0;
++	}
++	rc = kw_dax_query_raw(info);
++	if (rc < 0)
++		return rc;
++	return kw_dax_info_valid(info) ? 0 : -EINVAL;
++}
++
++int kw_dax_bind_blk(u32 blk_dev, u32 *fd_id_out, u64 *direct_base_out)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_DAX_BIND_BLK,
++		.handle = blk_dev,
++	};
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO))
++		return -EOPNOTSUPP;
++	rc = wasm_driver_accel_op(&d);
++	if (rc < 0)
++		return rc;
++	if (fd_id_out)
++		*fd_id_out = d.out_len;
++	if (direct_base_out)
++		*direct_base_out = d.out_caps;
++	return 0;
++}
++
++int kw_dax_map(u32 slot, u32 fd_id, u64 file_off, u32 len, u64 *linear_addr_out)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_DAX_MAP,
++		.handle = fd_id,
++		.in_sg_addr = file_off,
++		.in_len = len,
++		.param = (s32)slot,
++	};
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO))
++		return -EOPNOTSUPP;
++	rc = wasm_driver_accel_op(&d);
++	if (rc < 0)
++		return rc;
++	if (linear_addr_out)
++		*linear_addr_out = d.out_caps;
++	return rc;
++}
++
++int kw_dax_unmap(u32 slot)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = KWACCEL_OP_DAX_UNMAP,
++		.handle = slot,
++	};
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_DAX_RO))
++		return -EOPNOTSUPP;
++	return wasm_driver_accel_op(&d);
++}
++
++/* --------------------------------------------------------------------------
++ * ELF64 AArch64 Build-ID + PIE load_bias host notification (aot_pack.rs)
++ * -------------------------------------------------------------------------- */
++
++#define KW_ELF_MAX_PHDRS	64U
++#define KW_ELF_MAX_NOTE_BYTES	4096U
++#define KW_NT_GNU_BUILD_ID	3U
++
++static void kw_elf_send_event(u32 opcode, const struct kw_elf_notify_event *ev)
++{
++	struct kw_host_ext_desc d = {
++		.abi_version = KW_HOST_EXT_ABI_VERSION,
++		.opcode = opcode,
++		.in_sg_addr = (u64)(unsigned long)ev,
++		.in_len = sizeof(*ev),
++	};
++
++	wasm_driver_accel_op(&d);
++}
++
++static bool kw_elf_parse_file(struct file *file, unsigned long mapped_va,
++			      unsigned long mapped_off,
++			      struct kw_elf_notify_event *ev)
++{
++	struct elf64_hdr eh;
++	struct elf64_phdr *phdrs;
++	loff_t pos = 0;
++	ssize_t n;
++	size_t ph_bytes;
++	u16 i;
++	bool found_exec = false;
++
++	if (!file || !S_ISREG(file_inode(file)->i_mode))
++		return false;
++
++	n = kernel_read(file, &eh, sizeof(eh), &pos);
++	if (n != sizeof(eh))
++		return false;
++	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0)
++		return false;
++	if (eh.e_ident[EI_CLASS] != ELFCLASS64 ||
++	    eh.e_ident[EI_DATA] != ELFDATA2LSB ||
++	    le16_to_cpu(eh.e_machine) != EM_AARCH64)
++		return false;
++
++	ev->elf_type = le16_to_cpu(eh.e_type);
++	if (ev->elf_type != ET_EXEC && ev->elf_type != ET_DYN)
++		return false;
++	if (ev->elf_type == ET_DYN)
++		ev->flags |= KW_ELF_NOTIFY_F_PIE;
++
++	if (le16_to_cpu(eh.e_phentsize) != sizeof(struct elf64_phdr))
++		return false;
++	i = le16_to_cpu(eh.e_phnum);
++	if (!i || i > KW_ELF_MAX_PHDRS)
++		return false;
++
++	ph_bytes = (size_t)i * sizeof(struct elf64_phdr);
++	phdrs = kmalloc(ph_bytes, GFP_KERNEL);
++	if (!phdrs)
++		return false;
++
++	pos = le64_to_cpu(eh.e_phoff);
++	n = kernel_read(file, phdrs, ph_bytes, &pos);
++	if (n != (ssize_t)ph_bytes) {
++		kfree(phdrs);
++		return false;
++	}
++
++	for (i = 0; i < le16_to_cpu(eh.e_phnum); i++) {
++		u32 p_type = le32_to_cpu(phdrs[i].p_type);
++		u32 p_flags = le32_to_cpu(phdrs[i].p_flags);
++		u64 p_offset = le64_to_cpu(phdrs[i].p_offset);
++		u64 p_vaddr = le64_to_cpu(phdrs[i].p_vaddr);
++		u64 p_filesz = le64_to_cpu(phdrs[i].p_filesz);
++
++		if (!found_exec && p_type == PT_LOAD && (p_flags & PF_X)) {
++			u64 seg_off_lo = p_offset & PAGE_MASK;
++			u64 seg_off_hi = p_offset + p_filesz;
++
++			if (seg_off_hi >= p_offset &&
++			    mapped_off >= seg_off_lo &&
++			    mapped_off < seg_off_hi) {
++				u64 exp_va = (p_vaddr & PAGE_MASK) +
++					     (mapped_off - seg_off_lo);
++				ev->load_bias = (ev->elf_type == ET_DYN)
++						? (mapped_va - exp_va)
++						: 0ULL;
++				found_exec = true;
++			}
++		}
++
++		if (!(ev->flags & KW_ELF_NOTIFY_F_HAS_BUILD_ID) &&
++		    p_type == PT_NOTE &&
++		    p_filesz >= sizeof(struct elf64_note) &&
++		    p_filesz <= KW_ELF_MAX_NOTE_BYTES) {
++			u8 *nb = kmalloc(p_filesz, GFP_KERNEL);
++			loff_t npos = p_offset;
++
++			if (nb && kernel_read(file, nb, p_filesz, &npos) == (ssize_t)p_filesz) {
++				size_t off = 0;
++
++				while (off + sizeof(struct elf64_note) <= p_filesz) {
++					struct elf64_note nh;
++					u32 namesz, descsz, ntype;
++					size_t desc_off, next_off;
++
++					memcpy(&nh, nb + off, sizeof(nh));
++					namesz = le32_to_cpu(nh.n_namesz);
++					descsz = le32_to_cpu(nh.n_descsz);
++					ntype = le32_to_cpu(nh.n_type);
++					if (namesz > 1024 || descsz > 1024)
++						break;
++					desc_off = off + sizeof(nh) + ALIGN(namesz, 4);
++					next_off = desc_off + ALIGN(descsz, 4);
++					if (next_off > p_filesz)
++						break;
++					if (ntype == KW_NT_GNU_BUILD_ID &&
++					    namesz == 4 &&
++					    memcmp(nb + off + sizeof(nh), "GNU\0", 4) == 0 &&
++					    descsz >= 1 &&
++					    descsz <= KW_ELF_BUILD_ID_MAX) {
++						memcpy(ev->build_id, nb + desc_off, descsz);
++						ev->build_id_len = (u8)descsz;
++						ev->flags |= KW_ELF_NOTIFY_F_HAS_BUILD_ID;
++						break;
++					}
++					off = next_off;
++				}
++			}
++			kfree(nb);
++		}
++	}
++
++	kfree(phdrs);
++	return found_exec;
++}
++
++static void kw_elf_notify_file(struct mm_struct *mm, struct file *file,
++			       unsigned long mapped_va, unsigned long len,
++			       unsigned long off, u32 kind, bool is_main)
++{
++	struct kw_elf_notify_event ev = {
++		.magic = KW_ELF_NOTIFY_MAGIC,
++		.version = KW_ELF_NOTIFY_VERSION,
++		.event_kind = kind,
++		.mm_pgd = (u64)__pa(mm->pgd),
++		.text_start = mapped_va,
++		.text_len = len,
++		.file_offset = off,
++		.pid = (u32)task_tgid_nr(current),
++	};
++
++	if (is_main)
++		ev.flags |= KW_ELF_NOTIFY_F_MAIN_EXE;
++	if (!kw_elf_parse_file(file, mapped_va, off, &ev))
++		return;
++	kw_elf_send_event(KWACCEL_OP_ELF_MAP_NOTIFY, &ev);
++}
++
++struct kw_elf_vma_snap {
++	struct file *file;
++	unsigned long start;
++	unsigned long len;
++	unsigned long off;
++	bool is_main;
++};
++
++#define KW_ELF_EXEC_MAX_VMAS	8U
++
++void kw_elf_notify_exec(struct mm_struct *mm)
++{
++	struct kw_elf_vma_snap snaps[KW_ELF_EXEC_MAX_VMAS];
++	struct vm_area_struct *vma;
++	unsigned int n = 0, i;
++	VMA_ITERATOR(vmi, mm, 0);
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_ELF_BUILDID)))
++		return;
++	if (!mm || in_interrupt())
++		return;
++
++	mmap_read_lock(mm);
++	for_each_vma(vmi, vma) {
++		struct file *file = vma->vm_file;
++
++		if (!file || n >= KW_ELF_EXEC_MAX_VMAS)
++			continue;
++		if ((vma->vm_flags & (VM_EXEC | VM_WRITE)) != VM_EXEC)
++			continue;
++		snaps[n].file = get_file(file);
++		snaps[n].start = vma->vm_start;
++		snaps[n].len = vma->vm_end - vma->vm_start;
++		snaps[n].off = (unsigned long)vma->vm_pgoff << PAGE_SHIFT;
++		snaps[n].is_main = (file == mm->exe_file);
++		n++;
++	}
++	mmap_read_unlock(mm);
++
++	for (i = 0; i < n; i++) {
++		kw_elf_notify_file(mm, snaps[i].file, snaps[i].start,
++				   snaps[i].len, snaps[i].off,
++				   KW_ELF_EV_EXEC_MAP, snaps[i].is_main);
++		fput(snaps[i].file);
++	}
++}
++
++void kw_elf_notify_mmap(struct mm_struct *mm, unsigned int fd,
++			unsigned long mapped_va, unsigned long len,
++			unsigned long off)
++{
++	struct file *file;
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_ELF_BUILDID)))
++		return;
++	if (!mm || !len || in_interrupt())
++		return;
++
++	file = fget(fd);
++	if (!file)
++		return;
++	kw_elf_notify_file(mm, file, mapped_va, len, off,
++			   KW_ELF_EV_MMAP_EXEC, false);
++	fput(file);
++}
++
++void kw_elf_notify_unmap(struct mm_struct *mm, unsigned long start,
++			 unsigned long len)
++{
++	struct kw_elf_notify_event ev = {
++		.magic = KW_ELF_NOTIFY_MAGIC,
++		.version = KW_ELF_NOTIFY_VERSION,
++		.event_kind = KW_ELF_EV_UNMAP_OR_SMC,
++		.mm_pgd = mm ? (u64)__pa(mm->pgd) : 0ULL,
++		.text_start = start,
++		.text_len = len,
++		.pid = (u32)task_tgid_nr(current),
++	};
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_ELF_BUILDID)))
++		return;
++	kw_elf_send_event(KWACCEL_OP_ELF_UNMAP_NOTIFY, &ev);
++}
++
++void kw_elf_notify_mm_exit(struct mm_struct *mm)
++{
++	struct kw_elf_notify_event ev = {
++		.magic = KW_ELF_NOTIFY_MAGIC,
++		.version = KW_ELF_NOTIFY_VERSION,
++		.event_kind = KW_ELF_EV_MM_EXIT,
++		.mm_pgd = mm ? (u64)__pa(mm->pgd) : 0ULL,
++		.pid = (u32)task_tgid_nr(current),
++	};
++
++	if (likely(!kw_host_ext_has_cap(KWACCEL_CAP_ELF_BUILDID)))
++		return;
++	kw_elf_send_event(KWACCEL_OP_ELF_UNMAP_NOTIFY, &ev);
++}
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -6,6 +6,7 @@
+ #include <linux/module.h>
+ #include <linux/mm.h>
+ #include <linux/sched/task.h>
++#include <asm/kw_host_ext.h>
+ #include <asm/kwcpu.h>
+ #include <asm/processor.h>
+ #include <asm/random.h>
+@@ -41,6 +42,7 @@ void __init setup_arch(char **cmdline_p)
+ 
+ 	memblock_add(memory_start, memory_end - memory_start);
+ 	memblock_reserve(memory_start, kernel_end - memory_start);
++	kw_host_ext_setup_early();
+ #ifdef CONFIG_SMP
+ 	/*
+ 	 * With a shared memory the data segments are passive, and the start

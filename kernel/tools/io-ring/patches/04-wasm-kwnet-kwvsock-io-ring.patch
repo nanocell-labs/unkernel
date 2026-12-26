@@ -1,0 +1,718 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sat, 26 Dec 2026 11:27:14 +0000
+Subject: [PATCH] wasm: kwnet and kwvsock, add optional shared-memory io_ring
+ batching
+
+Add opt-in shared-memory SQ/CQ I/O ring support to drivers/net/kwnet.c
+(ring_id = 1, 64x64, 3,712 B single page) and net/vmw_vsock/kwvsock.c
+(ring_id = 2, 128x128, 6,784 B order-1 allocation), negotiated with zero
+new Wasm imports via KWACCEL_CAP_IO_RING (and optional KWVSOCK_F_IO_RING)
+over wasm_driver_accel_op().
+
+- kwnet: batches TX frames while netdev_xmit_more() is set (up to 64
+  frames per kick) and drains NAPI RX in batches of up to 32 pre-allocated
+  skbs via KW_IORING_OP_NET_RX_BUF with adaptive VirtIO event_idx IRQ
+  suppression on WASM_IRQ_IO_RING (IRQF_SHARED), preserving 64 KiB RX GRO
+  superframe handling when len > KWNET_RING_RX_ALLOC.
+- kwvsock: batches up to 64 linear TX packets in kwvsock_tx_work() via
+  KW_IORING_OP_VSOCK_TX_PKT (preserving strict -EAGAIN FIFO ordering) and
+  batches RX packets via KW_IORING_OP_VSOCK_RX_BUF (preserving GFP_ATOMIC
+  OOM safety and -EMSGSIZE fallback), re-registering ring 2 on snapshot
+  restore.
+
+When the host does not advertise KWACCEL_CAP_IO_RING, both drivers fall
+back transparently to their existing per-op host imports with zero extra
+memory allocated and zero runtime overhead.
+---
+ drivers/net/kwnet.c     | 243 ++++++++++++++++++++++++++++++++
+ net/vmw_vsock/kwvsock.c | 304 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 547 insertions(+)
+
+diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
+--- a/drivers/net/kwnet.c
++++ b/drivers/net/kwnet.c
+@@ -21,12 +21,16 @@
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <net/ip.h>
++#include <linux/kw_park.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
++#include <linux/notifier.h>
+ #include <linux/skbuff.h>
+ #include <linux/tcp.h>
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
++#include <asm/kw_host_ext.h>
++#include <asm/kw_io_ring.h>
+ #include <asm/wasm.h>
+ 
+ /* Host imports, module "unkernel" (js/core/kernel.ts). */
+@@ -56,6 +60,15 @@ struct kwnet {
+ 	struct net_device *dev;
+ 	struct napi_struct napi;
+ 	u8 *bounce;			/* TX linearisation buffer (CPU 0) */
++	struct kw_io_ring_ctrl *ring;	/* optional 64x64 shared-mem io_ring */
++	u32 ring_sq_tail;
++	u32 ring_cq_head;
++	u32 ring_tx_staged;
++	bool ring_active;
++	bool ring_irq_bound;
++#ifdef CONFIG_KW_PARK
++	struct notifier_block restore_nb;
++#endif
+ #ifdef CONFIG_SMP
+ 	struct sk_buff_head txq;	/* frames sent from other CPUs */
+ 	struct work_struct tx_work;	/* sends them, on CPU 0 */
+@@ -108,12 +121,193 @@ static bool kwnet_rx_gro_setup(struct sk_buff *skb, struct net_device *dev)
+ 	return true;
+ }
+ 
++#define KWNET_RING_RX_BATCH	32
++#define KWNET_RING_RX_ALLOC	(ETH_HLEN + 1536)
++/* Bit 0 of sqe->user_data tags TX (1) vs RX (0) on shared ring 1. */
++#define KWNET_UD_TX_BIT		1ULL
++
++static irqreturn_t kwnet_irq(int irq, void *dev_id);
++
++static void kwnet_ring_setup(struct kwnet *priv)
++{
++	struct kw_io_ring_ctrl *ctrl = priv->ring;
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING)) {
++		priv->ring_active = false;
++		return;
++	}
++	if (!priv->ring_irq_bound) {
++		if (request_irq(WASM_IRQ_IO_RING, kwnet_irq, IRQF_SHARED,
++				"kwnet-ring", priv->dev)) {
++			priv->ring_active = false;
++			return;
++		}
++		priv->ring_irq_bound = true;
++	}
++	if (!ctrl) {
++		ctrl = (struct kw_io_ring_ctrl *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
++		if (!ctrl)
++			return;
++		priv->ring = ctrl;
++	} else {
++		memset(ctrl, 0, PAGE_SIZE);
++	}
++	priv->ring_sq_tail = 0;
++	priv->ring_cq_head = 0;
++	priv->ring_tx_staged = 0;
++	if (kw_io_ring_init_ctrl(ctrl, KW_IO_RING_MIN_CAP, KW_IO_RING_MIN_CAP,
++				 KW_IO_RING_F_NET | KW_IO_RING_F_IRQ_SUPPRESS) < 0)
++		return;
++	rc = kw_io_ring_register((u64)(unsigned long)ctrl, ctrl->hdr.region_bytes,
++				 KW_IO_RING_ID_NET, ctrl->hdr.features);
++	if (rc < 0) {
++		priv->ring_active = false;
++		return;
++	}
++	priv->ring_active = true;
++	pr_info("kwnet: shared-memory io_ring active (64x64, %u B)\n",
++		ctrl->hdr.region_bytes);
++}
++
++/*
++ * Unified CQE reaper for shared ring 1: always drains every published CQE
++ * before advancing ctrl->cq.head and distinguishes TX vs RX via KWNET_UD_TX_BIT.
++ */
++static void kwnet_ring_reap(struct napi_struct *napi, struct kwnet *priv,
++			    int *rx_done, bool *rx_more, bool *rx_oversized)
++{
++	struct net_device *dev = priv->dev;
++	struct kw_io_ring_ctrl *ctrl = priv->ring;
++	struct kw_io_cqe *cqes = kw_io_ring_cqes(ctrl);
++	u32 tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++	u32 head = priv->ring_cq_head;
++
++	while (head != tail) {
++		struct kw_io_cqe cqe = cqes[head & ctrl->hdr.cq_mask];
++		bool is_tx = (cqe.user_data & KWNET_UD_TX_BIT) != 0;
++		struct sk_buff *skb = (struct sk_buff *)(unsigned long)(cqe.user_data & ~KWNET_UD_TX_BIT);
++
++		head++;
++		if (!skb)
++			continue;
++		if (is_tx) {
++			dev_consume_skb_any(skb);
++			continue;
++		}
++		if (cqe.res > 0 && cqe.res <= KWNET_RING_RX_ALLOC) {
++			skb_put(skb, cqe.res);
++			skb->protocol = eth_type_trans(skb, dev);
++			skb->ip_summed = CHECKSUM_UNNECESSARY;
++			dev->stats.rx_packets++;
++			dev->stats.rx_bytes += cqe.res;
++			if (napi)
++				napi_gro_receive(napi, skb);
++			else
++				netif_rx(skb);
++			if (rx_done)
++				(*rx_done)++;
++			if (rx_more && (cqe.flags & KW_IORING_CQE_F_MORE))
++				*rx_more = true;
++		} else {
++			if (rx_oversized && cqe.res == -KW_IORING_EMSGSIZE)
++				*rx_oversized = true;
++			dev_kfree_skb_any(skb);
++		}
++	}
++	if (head != priv->ring_cq_head) {
++		priv->ring_cq_head = head;
++		__atomic_store_n(&ctrl->cq.head, head, __ATOMIC_RELEASE);
++	}
++}
++
++static void kwnet_ring_tx_flush(struct kwnet *priv)
++{
++	if (!priv->ring_tx_staged)
++		return;
++	priv->ring_tx_staged = 0;
++	if (kw_io_ring_submit_need_kick(priv->ring, priv->ring_sq_tail))
++		kw_io_ring_kick(KW_IO_RING_ID_NET, 0);
++	kwnet_ring_reap(NULL, priv, NULL, NULL, NULL);
++}
++
++static int kwnet_ring_poll(struct napi_struct *napi, struct kwnet *priv,
++			   int budget, bool *fallback_legacy)
++{
++	struct kw_io_ring_ctrl *ctrl = priv->ring;
++	struct kw_io_sqe *sqes = kw_io_ring_sqes(ctrl);
++	int done = 0;
++	bool more = false, oversized = false;
++
++	*fallback_legacy = false;
++	kwnet_ring_tx_flush(priv);
++
++	while (done < budget) {
++		int batch = min_t(int, budget - done, KWNET_RING_RX_BATCH);
++		u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++		u32 avail = ctrl->hdr.sq_cap - (u32)(priv->ring_sq_tail - sq_head);
++		int staged = 0, i;
++
++		if (batch > (int)avail)
++			batch = (int)avail;
++		if (batch <= 0)
++			break;
++
++		for (i = 0; i < batch; i++) {
++			struct sk_buff *skb = napi_alloc_skb(napi, KWNET_RING_RX_ALLOC);
++			struct kw_io_sqe *sqe;
++
++			if (!skb)
++				break;
++			sqe = &sqes[priv->ring_sq_tail & ctrl->hdr.sq_mask];
++			sqe->opcode = KW_IORING_OP_NET_RX_BUF;
++			sqe->flags = KW_IORING_SQE_F_NONE;
++			sqe->dev_id = 0;
++			sqe->len = KWNET_RING_RX_ALLOC;
++			sqe->user_data = (u64)(unsigned long)skb;
++			sqe->guest_addr = (u64)(unsigned long)skb->data;
++			sqe->offset_or_port = 0;
++			priv->ring_sq_tail++;
++			staged++;
++		}
++		if (!staged)
++			break;
++
++		if (kw_io_ring_submit_need_kick(ctrl, priv->ring_sq_tail))
++			kw_io_ring_kick(KW_IO_RING_ID_NET, 0);
++
++		more = false;
++		oversized = false;
++		kwnet_ring_reap(napi, priv, &done, &more, &oversized);
++		if (oversized) {
++			/* Drain the oversized 64 KiB GRO superframe via legacy recv. */
++			*fallback_legacy = true;
++			return done;
++		}
++		if (!more)
++			break;
++	}
++
++	if (done < budget && napi_complete_done(napi, done) &&
++	    !kw_io_ring_cq_arm_event_idx(ctrl, priv->ring_cq_head, priv->ring_cq_head))
++		napi_schedule(napi);
++	return done;
++}
++
+ static int kwnet_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct kwnet *priv = container_of(napi, struct kwnet, napi);
+ 	struct net_device *dev = priv->dev;
+ 	int done = 0;
+ 
++	if (priv->ring_active && wasm_driver_net_rx_len() <= KWNET_RING_RX_ALLOC) {
++		bool fallback_legacy = false;
++
++		done = kwnet_ring_poll(napi, priv, budget, &fallback_legacy);
++		if (!fallback_legacy)
++			return done;
++	}
++
+ 	while (done < budget) {
+ 		long len = wasm_driver_net_rx_len();
+ 		struct sk_buff *skb;
+@@ -170,6 +364,34 @@ static void kwnet_send(struct kwnet *priv, struct sk_buff *skb)
+ 		dev->stats.tx_dropped++;
+ 		goto out;
+ 	}
++	if (priv->ring_active && !skb_is_nonlinear(skb)) {
++		struct kw_io_ring_ctrl *ctrl = priv->ring;
++		u32 sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++
++		if ((u32)(priv->ring_sq_tail - sq_head) >= ctrl->hdr.sq_cap)
++			kwnet_ring_tx_flush(priv);
++		sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++		if ((u32)(priv->ring_sq_tail - sq_head) < ctrl->hdr.sq_cap) {
++			struct kw_io_sqe *sqe = &kw_io_ring_sqes(ctrl)[priv->ring_sq_tail & ctrl->hdr.sq_mask];
++
++			sqe->opcode = KW_IORING_OP_NET_TX_FRAME;
++			sqe->flags = KW_IORING_SQE_F_NONE;
++			sqe->dev_id = 0;
++			sqe->len = skb->len;
++			sqe->user_data = ((u64)(unsigned long)skb) | KWNET_UD_TX_BIT;
++			sqe->guest_addr = (u64)(unsigned long)skb->data;
++			sqe->offset_or_port = 0;
++			priv->ring_sq_tail++;
++			priv->ring_tx_staged++;
++			if (likely(skb->protocol != htons(KWNET_CAP_ETHERTYPE))) {
++				dev->stats.tx_packets++;
++				dev->stats.tx_bytes += skb->len;
++			}
++			if (!netdev_xmit_more() || priv->ring_tx_staged >= KW_IO_RING_MAX_BATCH)
++				kwnet_ring_tx_flush(priv);
++			return;
++		}
++	}
+ 	if (skb_is_nonlinear(skb)) {
+ 		skb_copy_bits(skb, 0, priv->bounce, skb->len);
+ 		data = priv->bounce;
+@@ -286,6 +508,17 @@ static int kwnet_stop(struct net_device *dev)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_KW_PARK
++static int kwnet_restored(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct kwnet *priv = container_of(nb, struct kwnet, restore_nb);
++
++	priv->ring_active = false;
++	kwnet_ring_setup(priv);
++	return NOTIFY_OK;
++}
++#endif
++
+ static const struct net_device_ops kwnet_ops = {
+ 	.ndo_open		= kwnet_open,
+ 	.ndo_stop		= kwnet_stop,
+@@ -339,14 +572,24 @@ static int __init kwnet_init(void)
+ 	err = request_irq(WASM_IRQ_NET, kwnet_irq, 0, "kwnet", dev);
+ 	if (err)
+ 		goto err_napi;
++	if (kw_host_ext_has_cap(KWACCEL_CAP_IO_RING))
++		kwnet_ring_setup(priv);
++#ifdef CONFIG_KW_PARK
++	priv->restore_nb.notifier_call = kwnet_restored;
++#endif
+ 	err = register_netdev(dev);
+ 	if (err)
+ 		goto err_irq;
++#ifdef CONFIG_KW_PARK
++	kw_park_register_restore_notifier(&priv->restore_nb);
++#endif
+ 	netdev_info(dev, "kwnet host network, MAC %pM, MTU %u\n",
+ 		    dev->dev_addr, dev->mtu);
+ 	return 0;
+ 
+ err_irq:
++	if (priv->ring_irq_bound)
++		free_irq(WASM_IRQ_IO_RING, dev);
+ 	free_irq(WASM_IRQ_NET, dev);
+ err_napi:
+ 	netif_napi_del(&priv->napi);
+diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
+--- a/net/vmw_vsock/kwvsock.c
++++ b/net/vmw_vsock/kwvsock.c
+@@ -58,6 +58,8 @@
+ #include <linux/slab.h>
+ #include <linux/virtio_vsock.h>
+ #include <asm/irq.h>
++#include <asm/kw_host_ext.h>
++#include <asm/kw_io_ring.h>
+ #include <asm/wasm.h>
+ 
+ /* The guest's CID (3, QEMU's usual first guest CID). The host is 2. */
+@@ -68,6 +70,7 @@
+ 
+ /* Optional capability flag returned (> 0) by wasm_driver_vsock_init(). */
+ #define KWVSOCK_F_ANY_CPU_TX	(1U << 0)
++#define KWVSOCK_F_IO_RING	(1U << 1)
+ 
+ /*
+  * Packets a work item moves per run; with more left it requeues itself.
+@@ -123,8 +126,21 @@ struct kwvsock {
+ 	struct mutex rx_lock;		/* serializes host RX drain and rx_bounce */
+ 	bool any_cpu_tx;		/* host serves wasm_driver_vsock_send on any CPU */
+ 	unsigned long rx_dropped;	/* malformed packets from the host */
++	/* Optional 128x128 shared-memory io_ring (ring_id = 2, 6,784 B order-1). */
++	struct kw_io_ring_ctrl *ring;
++	struct mutex ring_lock;
++	u32 ring_sq_tail;
++	u32 ring_cq_head;
++	bool ring_active;
++	bool ring_irq_bound;
++	bool host_adv_ring;
+ };
+ 
++/* Bit 0 of sqe->user_data tags TX (1) vs RX (0) on shared ring 2. */
++#define KWVSOCK_UD_TX_BIT	1ULL
++
++static irqreturn_t kwvsock_irq(int irq, void *dev_id);
++
+ static struct kwvsock kwvsock;
+ 
+ /*
+@@ -167,10 +183,157 @@ static bool kwvsock_xmit(struct sk_buff *skb)
+ 	return true;
+ }
+ 
++static void kwvsock_ring_setup(void)
++{
++	struct kw_io_ring_ctrl *ctrl = kwvsock.ring;
++	int rc;
++
++	if (!kw_host_ext_has_cap(KWACCEL_CAP_IO_RING) && !kwvsock.host_adv_ring) {
++		kwvsock.ring_active = false;
++		return;
++	}
++	if (!kwvsock.ring_irq_bound) {
++		if (request_irq(WASM_IRQ_IO_RING, kwvsock_irq, IRQF_SHARED,
++				"kwvsock-ring", &kwvsock)) {
++			kwvsock.ring_active = false;
++			return;
++		}
++		kwvsock.ring_irq_bound = true;
++	}
++	if (!ctrl) {
++		ctrl = (struct kw_io_ring_ctrl *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1);
++		if (!ctrl)
++			return;
++		kwvsock.ring = ctrl;
++	} else {
++		memset(ctrl, 0, PAGE_SIZE << 1);
++	}
++	kwvsock.ring_sq_tail = 0;
++	kwvsock.ring_cq_head = 0;
++	if (kw_io_ring_init_ctrl(ctrl, 128, 128,
++				 KW_IO_RING_F_VSOCK | KW_IO_RING_F_IRQ_SUPPRESS) < 0)
++		return;
++	rc = kw_io_ring_register((u64)(unsigned long)ctrl, ctrl->hdr.region_bytes,
++				 KW_IO_RING_ID_VSOCK, ctrl->hdr.features);
++	if (rc < 0) {
++		kwvsock.ring_active = false;
++		return;
++	}
++	kwvsock.ring_active = true;
++	pr_info("kwvsock: shared-memory io_ring active (128x128, %u B)\n",
++		ctrl->hdr.region_bytes);
++}
++
++static bool kwvsock_skb_ring_tx_eligible(struct sk_buff *skb)
++{
++	return !skb_is_nonlinear(skb) &&
++	       (const u8 *)skb->data ==
++	       (const u8 *)virtio_vsock_hdr(skb) + sizeof(struct virtio_vsock_hdr);
++}
++
++static int kwvsock_tx_work_ring(void)
++{
++	struct kw_io_ring_ctrl *ctrl = kwvsock.ring;
++	struct sk_buff *requeue[KWVSOCK_BATCH];
++	int staged = 0, n_requeue = 0, i, limit;
++	u32 sq_head, avail, tail, head;
++
++	mutex_lock(&kwvsock.ring_lock);
++	if (!kwvsock.ring_active) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return -1;
++	}
++
++	sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++	avail = ctrl->hdr.sq_cap - (u32)(kwvsock.ring_sq_tail - sq_head);
++	limit = (int)min_t(u32, KWVSOCK_BATCH, avail);
++	if (limit <= 0) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return -1;
++	}
++
++	while (staged < limit) {
++		struct sk_buff *skb = virtio_vsock_skb_dequeue(&kwvsock.tx_queue);
++		struct kw_io_sqe *sqe;
++
++		if (!skb)
++			break;
++		if (!kwvsock_skb_ring_tx_eligible(skb)) {
++			if (staged) {
++				virtio_vsock_skb_queue_head(&kwvsock.tx_queue, skb);
++				break;
++			}
++			mutex_unlock(&kwvsock.ring_lock);
++			if (!kwvsock_xmit(skb))
++				virtio_vsock_skb_queue_head(&kwvsock.tx_queue, skb);
++			return 1;
++		}
++		sqe = &kw_io_ring_sqes(ctrl)[kwvsock.ring_sq_tail & ctrl->hdr.sq_mask];
++		sqe->opcode = KW_IORING_OP_VSOCK_TX_PKT;
++		sqe->flags = KW_IORING_SQE_F_NONE;
++		sqe->dev_id = 0;
++		sqe->len = sizeof(struct virtio_vsock_hdr) + skb->len;
++		sqe->user_data = ((u64)(unsigned long)skb) | KWVSOCK_UD_TX_BIT;
++		sqe->guest_addr = (u64)(unsigned long)virtio_vsock_hdr(skb);
++		sqe->offset_or_port = 0;
++		kwvsock.ring_sq_tail++;
++		staged++;
++	}
++
++	if (!staged) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return 0;
++	}
++
++	if (kw_io_ring_submit_need_kick(ctrl, kwvsock.ring_sq_tail))
++		kw_io_ring_kick(KW_IO_RING_ID_VSOCK, 0);
++
++	head = kwvsock.ring_cq_head;
++	tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++	while (head != tail) {
++		struct kw_io_cqe cqe = kw_io_ring_cqes(ctrl)[head & ctrl->hdr.cq_mask];
++		bool is_tx = (cqe.user_data & KWVSOCK_UD_TX_BIT) != 0;
++		struct sk_buff *skb = (struct sk_buff *)(unsigned long)(cqe.user_data & ~KWVSOCK_UD_TX_BIT);
++
++		head++;
++		if (!skb)
++			continue;
++		if (!is_tx) {
++			kfree_skb(skb);
++			continue;
++		}
++		if (cqe.res == -KW_IORING_EAGAIN && n_requeue < KWVSOCK_BATCH) {
++			requeue[n_requeue++] = skb;
++		} else {
++			virtio_transport_deliver_tap_pkt(skb);
++			virtio_transport_consume_skb_sent(skb, true);
++		}
++	}
++	kwvsock.ring_cq_head = head;
++	__atomic_store_n(&ctrl->cq.head, head, __ATOMIC_RELEASE);
++	mutex_unlock(&kwvsock.ring_lock);
++
++	/* Preserve strict FIFO ordering on -EAGAIN by re-queuing in reverse. */
++	for (i = n_requeue - 1; i >= 0; i--)
++		virtio_vsock_skb_queue_head(&kwvsock.tx_queue, requeue[i]);
++	return n_requeue ? 0 : staged;
++}
++
+ static void kwvsock_tx_work(struct kthread_work *work)
+ {
+ 	int n;
+ 
++	if (kwvsock.ring_active) {
++		n = kwvsock_tx_work_ring();
++		if (n >= 0) {
++			if (n == KWVSOCK_BATCH)
++				kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++			if (task_is_running(kwvsock.rx_worker->task))
++				yield();
++			return;
++		}
++	}
++
+ 	for (n = 0; n < KWVSOCK_BATCH; n++) {
+ 		struct sk_buff *skb = virtio_vsock_skb_dequeue(&kwvsock.tx_queue);
+ 
+@@ -362,6 +525,126 @@ static int kwvsock_rx_drain_one(void)
+ 	return 1;
+ }
+ 
++/*
++ * Batched RX drain over shared-memory io_ring (ring_id = 2).
++ * Stages up to @max_pkts linear skbs (4 KiB headroom+payload fast slots;
++ * oversized packets returning -EMSGSIZE fall back cleanly to kwvsock_rx_drain_one()).
++ */
++#define KWVSOCK_RING_RX_BUF_LEN	SKB_WITH_OVERHEAD(PAGE_SIZE)
++
++static int kwvsock_rx_drain_ring(int max_pkts)
++{
++	struct kw_io_ring_ctrl *ctrl = kwvsock.ring;
++	int staged = 0, delivered = 0, limit;
++	bool need_fallback = false;
++	u32 sq_head, avail, head, tail;
++
++	if (max_pkts > 32)
++		max_pkts = 32;
++	if (!mutex_trylock(&kwvsock.ring_lock))
++		return -1;
++	if (!kwvsock.ring_active) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return -1;
++	}
++
++	sq_head = __atomic_load_n(&ctrl->sq.head, __ATOMIC_ACQUIRE);
++	avail = ctrl->hdr.sq_cap - (u32)(kwvsock.ring_sq_tail - sq_head);
++	limit = (int)min_t(u32, (u32)max_pkts, avail);
++	if (limit <= 0) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return -1;
++	}
++
++	while (staged < limit) {
++		struct sk_buff *skb = virtio_vsock_alloc_linear_skb(KWVSOCK_RING_RX_BUF_LEN,
++								    GFP_ATOMIC | __GFP_NOWARN);
++		struct kw_io_sqe *sqe;
++
++		if (!skb)
++			break;
++		sqe = &kw_io_ring_sqes(ctrl)[kwvsock.ring_sq_tail & ctrl->hdr.sq_mask];
++		sqe->opcode = KW_IORING_OP_VSOCK_RX_BUF;
++		sqe->flags = KW_IORING_SQE_F_NONE;
++		sqe->dev_id = 0;
++		sqe->len = KWVSOCK_RING_RX_BUF_LEN;
++		sqe->user_data = (u64)(unsigned long)skb;
++		sqe->guest_addr = (u64)(unsigned long)skb->head;
++		sqe->offset_or_port = 0;
++		kwvsock.ring_sq_tail++;
++		staged++;
++	}
++
++	if (!staged) {
++		mutex_unlock(&kwvsock.ring_lock);
++		return -ENOMEM;
++	}
++
++	if (kw_io_ring_submit_need_kick(ctrl, kwvsock.ring_sq_tail))
++		kw_io_ring_kick(KW_IO_RING_ID_VSOCK, 0);
++
++	head = kwvsock.ring_cq_head;
++	tail = __atomic_load_n(&ctrl->cq.tail, __ATOMIC_ACQUIRE);
++	while (head != tail) {
++		struct kw_io_cqe cqe = kw_io_ring_cqes(ctrl)[head & ctrl->hdr.cq_mask];
++		bool is_tx = (cqe.user_data & KWVSOCK_UD_TX_BIT) != 0;
++		struct sk_buff *skb = (struct sk_buff *)(unsigned long)(cqe.user_data & ~KWVSOCK_UD_TX_BIT);
++
++		head++;
++		if (!skb)
++			continue;
++		if (is_tx) {
++			virtio_transport_deliver_tap_pkt(skb);
++			virtio_transport_consume_skb_sent(skb, true);
++			continue;
++		}
++		if (cqe.res >= (s32)sizeof(struct virtio_vsock_hdr) &&
++		    cqe.res <= (s32)KWVSOCK_RING_RX_BUF_LEN) {
++			struct virtio_vsock_hdr *hdr = virtio_vsock_hdr(skb);
++			u32 payload = le32_to_cpu(hdr->len);
++
++			if (payload == (u32)cqe.res - sizeof(*hdr)) {
++				unsigned int noreclaim;
++
++				if (payload)
++					virtio_vsock_skb_put(skb, payload);
++				virtio_transport_deliver_tap_pkt(skb);
++				noreclaim = memalloc_noreclaim_save();
++				virtio_transport_recv_pkt(&kwvsock_transport, skb, NULL);
++				memalloc_noreclaim_restore(noreclaim);
++				delivered++;
++				continue;
++			}
++			kwvsock.rx_dropped++;
++		} else if (cqe.res == -KW_IORING_EMSGSIZE) {
++			need_fallback = true;
++		}
++		kfree_skb(skb);
++	}
++	kwvsock.ring_cq_head = head;
++	__atomic_store_n(&ctrl->cq.head, head, __ATOMIC_RELEASE);
++	mutex_unlock(&kwvsock.ring_lock);
++
++	if (need_fallback) {
++		int fb;
++
++		for (fb = 0; fb < KWVSOCK_BATCH; fb++) {
++			int rc = kwvsock_rx_drain_one();
++
++			if (rc == 0)
++				break;
++			if (rc < 0) {
++				kthread_queue_delayed_work(kwvsock.rx_worker,
++							   &kwvsock.rx_work,
++							   msecs_to_jiffies(10));
++				break;
++			}
++			delivered += rc;
++		}
++	}
++	return delivered;
++}
++
+ /*
+  * Synchronously drain up to @max_pkts host replies that arrived inline during
+  * wasm_driver_vsock_send() (e.g. host 9P/vsock handlers that push the reply
+@@ -406,6 +689,18 @@ static void kwvsock_rx_work(struct kthread_work *work)
+ 	int n;
+ 
+ 	mutex_lock(&kwvsock.rx_lock);
++	if (kwvsock.ring_active) {
++		int got = kwvsock_rx_drain_ring(KWVSOCK_BATCH);
++
++		if (got >= 0) {
++			mutex_unlock(&kwvsock.rx_lock);
++			if (got >= 32 || wasm_driver_vsock_rx_len() > 0)
++				kthread_mod_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work, 0);
++			if (task_is_running(kwvsock.tx_worker->task))
++				yield();
++			return;
++		}
++	}
+ 	for (n = 0; n < KWVSOCK_BATCH; n++) {
+ 		int rc = kwvsock_rx_drain_one();
+ 
+@@ -457,6 +752,10 @@ static void kwvsock_reset_sock(struct sock *sk)
+  */
+ static int kwvsock_restored(struct notifier_block *nb, unsigned long action, void *data)
+ {
++	mutex_lock(&kwvsock.ring_lock);
++	kwvsock.ring_active = false;
++	kwvsock_ring_setup();
++	mutex_unlock(&kwvsock.ring_lock);
+ 	vsock_for_each_connected_socket(&kwvsock_transport.transport, kwvsock_reset_sock);
+ 	return NOTIFY_OK;
+ }
+@@ -476,9 +775,12 @@ static int __init kwvsock_init(void)
+ 	}
+ 	if (err > 0 && (err & KWVSOCK_F_ANY_CPU_TX))
+ 		kwvsock.any_cpu_tx = true;
++	if (err > 0 && (err & KWVSOCK_F_IO_RING))
++		kwvsock.host_adv_ring = true;
+ 
+ 	spin_lock_init(&kwvsock.tx_bounce_lock);
+ 	mutex_init(&kwvsock.rx_lock);
++	mutex_init(&kwvsock.ring_lock);
+ 	skb_queue_head_init(&kwvsock.tx_queue);
+ 	kthread_init_work(&kwvsock.tx_work, kwvsock_tx_work);
+ 	kthread_init_delayed_work(&kwvsock.rx_work, kwvsock_rx_work);
+@@ -511,6 +813,8 @@ static int __init kwvsock_init(void)
+ 	err = request_irq(WASM_IRQ_VSOCK, kwvsock_irq, 0, "kwvsock", &kwvsock);
+ 	if (err)
+ 		goto err_workers;
++	if (kw_host_ext_has_cap(KWACCEL_CAP_IO_RING) || kwvsock.host_adv_ring)
++		kwvsock_ring_setup();
+ 	err = vsock_core_register(&kwvsock_transport.transport, VSOCK_TRANSPORT_F_G2H);
+ 	if (err)
+ 		goto err_irq;

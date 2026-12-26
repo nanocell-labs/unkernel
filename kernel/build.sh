@@ -11,7 +11,7 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|smp|headless|micro|lower|datadisk|base|distro|stats|patches|all]  (default: all)
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -101,9 +101,13 @@
 #   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
+#   KOUT_HEADLESS=dir  Headless kernel build output (default: vendor/build/kernel-headless)
+#   KOUT_MICRO=dir     Micro kernel build output (default: vendor/build/kernel-micro)
 #   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
 #   WASM_OPT=path  wasm-opt for the 32-bit lowering (default: vendor/toolchain/binaryen,
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
+#   KW_WASM_OPT_PRESET=name  offline Binaryen + PGO preset for kernel/tools/opt-vmlinux.mjs
+#                  (default: O3-pgo; `none` falls back to plain `wasm-opt -O2`)
 set -euo pipefail
 
 . "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
@@ -129,6 +133,8 @@ kout="${KOUT:-$build/kernel}"
 base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
 distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
 kout_smp="${KOUT_SMP:-$build/kernel-smp}"
+kout_headless="${KOUT_HEADLESS:-$build/kernel-headless}"
+kout_micro="${KOUT_MICRO:-$build/kernel-micro}"
 toolchain="$vendor/toolchain/bin"
 
 need_clang() {
@@ -353,14 +359,22 @@ check_config() {
 	fi
 }
 
-# build_kernel [up|smp]: the UP kernel (kw_defconfig) into KOUT, or the SMP
-# kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into KOUT_SMP,
-# from the same tree, then lowered (vmlinux32.wasm).
+# build_kernel [up|smp|headless|micro]: the UP kernel (kw_defconfig) into KOUT,
+# the SMP kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into
+# KOUT_SMP, the headless sandbox kernel (kw_headless_defconfig) into
+# KOUT_HEADLESS, or the ultra-lean micro kernel (kw_micro_defconfig) into
+# KOUT_MICRO, from the same tree, then lowered (vmlinux32.wasm).
 build_kernel() {
 	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) f stale= kwemu
 	if [ "$variant" = smp ]; then
 		out="$kout_smp"
 		frags+=(kw_smp.config)
+	elif [ "$variant" = headless ]; then
+		out="$kout_headless"
+		frags=(kw_headless_defconfig)
+	elif [ "$variant" = micro ]; then
+		out="$kout_micro"
+		frags=(kw_micro_defconfig)
 	fi
 	[ -x "$toolchain/wasm-ld" ] && [ "$(cat "$toolchain/.llvm-patches" 2>/dev/null)" = "$(llvm_patches_sum)" ] ||
 		build_toolchain
@@ -394,7 +408,7 @@ build_kernel() {
 	fi
 	"${make_cmd[@]}" -j"$jobs" vmlinux
 	echo "kernel ($variant): $out/vmlinux"
-	lower_kernel "$out"
+	lower_kernel "$out" "$variant"
 }
 
 # Binaryen release binaries (wasm-opt) into vendor/toolchain/binaryen.
@@ -437,8 +451,27 @@ find_wasm_opt() {
 # exact because guest RAM is < 4 GiB. The import/export signatures (and with
 # them JSPI) are unchanged. Fetches the pinned Binaryen if there is no wasm-opt.
 # $1: the kernel build output (default KOUT).
+# $2: optional variant (up|smp|headless|micro); inferred from $1/.config when omitted.
 lower_kernel() {
-	local k="${1:-$kout}" wasm_opt
+	local k="${1:-$kout}" variant="${2:-}" wasm_opt preset="${KW_WASM_OPT_PRESET:-}"
+	if [ -z "$variant" ]; then
+		if [ "$k" = "$kout_smp" ] || grep -qx 'CONFIG_SMP=y' "$k/.config" 2>/dev/null; then
+			variant=smp
+		elif [ "$k" = "$kout_micro" ]; then
+			variant=micro
+		elif [ "$k" = "$kout_headless" ]; then
+			variant=headless
+		else
+			variant=up
+		fi
+	fi
+	if [ -z "$preset" ]; then
+		if [ "$variant" = micro ] || [ "$variant" = headless ]; then
+			preset=strip-Os-pgo
+		else
+			preset=O3-pgo
+		fi
+	fi
 	wasm_opt="$(find_wasm_opt)"
 	[ -n "$wasm_opt" ] || { fetch_binaryen && wasm_opt="$(find_wasm_opt)"; } || true
 	if [ -z "$wasm_opt" ]; then
@@ -450,15 +483,45 @@ lower_kernel() {
 		fi
 		return 1
 	fi
-	# -g keeps the name section (function names in traps and stack dumps).
-	# In current Binaryen --table64-lowering is an alias of --memory64-lowering
-	# (which lowers both); giving both is harmless (identical output) and also
-	# covers releases where they were separate passes. -O2 then optimizes
-	# the lowered module (about 4% smaller and as much faster on shell
-	# commands; -O3 was no faster).
-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
-	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
-	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
+	if [ "$preset" != none ] && [ -f "$root/kernel/tools/opt-vmlinux.mjs" ] && command -v node >/dev/null 2>&1; then
+		# Offline Binaryen + PGO hot-function reordering (kernel/tools/opt-vmlinux.mjs):
+		# auto-gates --enable-threads strictly to SMP/shared-memory modules so UP never
+		# gains a spurious +atomics target_features entry, preserves the "name" section
+		# for stack dumps and SMP kwremap, and verifies structural/Wasm invariants.
+		local opt_args=(--lower --preset "$preset")
+		if command -v wasm-tools >/dev/null 2>&1; then
+			opt_args+=(--verify)
+		else
+			echo "lower: wasm-tools not found; skipping --verify" >&2
+		fi
+		WASM_OPT="$wasm_opt" node "$root/kernel/tools/opt-vmlinux.mjs" \
+			"$k/vmlinux" -o "$k/vmlinux32.tmp.wasm" "${opt_args[@]}"
+		if [ "$variant" = micro ]; then
+			"$wasm_opt" "$k/vmlinux32.tmp.wasm" --strip-debug -Oz \
+				--zero-filled-memory --memory-packing \
+				--enable-bulk-memory --enable-simd --enable-sign-ext \
+				--enable-nontrapping-float-to-int --enable-tail-call \
+				--enable-multimemory --enable-mutable-globals \
+				-o "$k/vmlinux32.micro.tmp.wasm"
+			mv "$k/vmlinux32.micro.tmp.wasm" "$k/vmlinux32.tmp.wasm"
+			if command -v wasm-tools >/dev/null 2>&1; then
+				wasm-tools validate --features all "$k/vmlinux32.tmp.wasm"
+			fi
+		fi
+		mv "$k/vmlinux32.tmp.wasm" "$k/vmlinux32.wasm"
+		echo "kernel (32-bit memory, $preset): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
+	else
+		# Fallback to plain wasm-opt when KW_WASM_OPT_PRESET=none, opt-vmlinux.mjs
+		# is absent, or node is unavailable. -g keeps the name section; pass
+		# --enable-threads ONLY on SMP so UP never emits +atomics in target_features.
+		local opt_flags=(-g --memory64-lowering --table64-lowering -O2)
+		if [ "$variant" = smp ]; then
+			opt_flags+=(--enable-threads)
+		fi
+		"$wasm_opt" "$k/vmlinux" "${opt_flags[@]}" -o "$k/vmlinux32.wasm.tmp"
+		mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
+		echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
+	fi
 }
 
 # The bundle's SMP options (bundle.mjs): the SMP kernel and the file that
@@ -484,14 +547,16 @@ smp_bundle_args() {
 # data disk template and the patch to the SMP kernel bundled in custom
 # sections; the runtime boots it when given no initrd of its own.
 # $1: the bundle's file name (default unkernel.wasm; another name, the
-# stats bundle, gets no SMP patch and no web/kernel/ copy).
+# $1: the bundle's file name (default unkernel.wasm; another name, such as the
+# stats/headless/micro bundle, gets no SMP patch and no web/kernel/ copy).
+# $2: optional kernel vmlinux32.wasm path (default $kout/vmlinux32.wasm).
 bundle_base() {
-	local name="${1:-unkernel.wasm}" out="$build/bundle" cpio="$base_out/base.cpio" web=1
+	local name="${1:-unkernel.wasm}" kwasm="${2:-$kout/vmlinux32.wasm}" out="$build/bundle" cpio="$base_out/base.cpio" web=1
 	if [ -n "${KW_BASE_OUT:-}" ]; then
 		out="$base_out" web=
 	fi
 	[ -f "$cpio" ] || { echo "bundle: no $cpio (run '$0 base')" >&2; return 1; }
-	[ -f "$kout/vmlinux32.wasm" ] || { echo "bundle: no $kout/vmlinux32.wasm (run '$0 lower')" >&2; return 1; }
+	[ -f "$kwasm" ] || { echo "bundle: no $kwasm (run '$0 lower')" >&2; return 1; }
 	mkdir -p "$out"
 	local dd=() smp=() args tpl="$build/disk/kwdata.kwsparse.gz"
 	if [ -f "$tpl" ]; then
@@ -503,7 +568,7 @@ bundle_base() {
 		args="$(smp_bundle_args)" || return 1
 		[ -z "$args" ] || mapfile -t smp <<< "$args"
 	fi
-	node "$root/kernel/tools/bundle.mjs" "$kout/vmlinux32.wasm" "$cpio" -o "$out/$name" \
+	node "$root/kernel/tools/bundle.mjs" "$kwasm" "$cpio" -o "$out/$name" \
 		--cmdline "console=hvc0 rdinit=/init" --no-gzip "${dd[@]}" "${smp[@]}"
 	# The page's dev server runs web/kernel/'s copy (web/scripts/kernel.ts).
 	if [ -n "$web" ] && [ "$name" = unkernel.wasm ]; then
@@ -584,9 +649,19 @@ toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
+headless)
+	build_kernel headless
+	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-headless.wasm "$kout_headless/vmlinux32.wasm" || true
+	;;
+micro)
+	build_kernel micro
+	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-micro.wasm "$kout_micro/vmlinux32.wasm" || true
+	;;
 lower)
-	lower_kernel "$kout"
-	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp"; fi
+	lower_kernel "$kout" up
+	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp" smp; fi
+	if [ -f "$kout_headless/vmlinux" ]; then lower_kernel "$kout_headless" headless; fi
+	if [ -f "$kout_micro/vmlinux" ]; then lower_kernel "$kout_micro" micro; fi
 	refresh_bundle
 	;;
 datadisk) build_datadisk; refresh_bundle ;;
@@ -609,5 +684,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|headless|micro|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
 esac

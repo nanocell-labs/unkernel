@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@localhost>
+Date: Sat, 26 Dec 2026 06:30:00 +0000
+Subject: [PATCH] arch/wasm: enable DCACHE_WORD_ACCESS and HAVE_EFFICIENT_UNALIGNED_ACCESS
+
+Without CONFIG_DCACHE_WORD_ACCESS, VFS hash_name() (fs/namei.c) and
+dentry_string_cmp() (fs/dcache.c) execute byte-at-a-time loops on every
+path lookup (d_lookup / link_path_walk). Wasm64 linear memory supports
+unaligned 64-bit loads natively on ARM64 and x86-64 hosts, and kernel
+memory is a single flat direct-mapped range [0, memory_end).
+
+Provide load_unaligned_zeropad() in asm/word-at-a-time.h with a fast
+single-load path for addresses below memory_end - 8 (and a safe tail copy
+for the final 7 bytes of linear memory) and select DCACHE_WORD_ACCESS and
+HAVE_EFFICIENT_UNALIGNED_ACCESS on arch/wasm.
+
+---
+ arch/wasm/Kconfig                        |  2 ++
+ arch/wasm/include/asm/word-at-a-time.h   | 31 ++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+ create mode 100644 arch/wasm/include/asm/word-at-a-time.h
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -47,6 +47,8 @@ config WASM
+ 	select CMA
+ 	select HAVE_ARCH_MMAP_RND_BITS
+ 	select LOCK_MM_AND_FIND_VMA
++	select HAVE_EFFICIENT_UNALIGNED_ACCESS
++	select DCACHE_WORD_ACCESS
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+ 	select ARCH_TASKS_STAY_ON_CPU if SMP
+diff --git a/arch/wasm/include/asm/word-at-a-time.h b/arch/wasm/include/asm/word-at-a-time.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/word-at-a-time.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_WORD_AT_A_TIME_H
++#define _ASM_WASM_WORD_AT_A_TIME_H
++
++#include <asm-generic/word-at-a-time.h>
++
++#ifdef CONFIG_DCACHE_WORD_ACCESS
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <asm/page.h>
++
++/*
++ * Kernel memory is a flat direct-mapped Wasm linear memory [0, memory_end).
++ * An unaligned 64-bit load never faults unless it would cross memory_end.
++ */
++static inline unsigned long load_unaligned_zeropad(const void *addr)
++{
++	unsigned long p = (unsigned long)addr;
++	unsigned long ret = 0;
++
++	if (likely(p + sizeof(unsigned long) <= memory_end))
++		return get_unaligned((const unsigned long *)addr);
++
++	if (p < memory_end)
++		memcpy(&ret, addr, memory_end - p);
++	return ret;
++}
++#endif /* CONFIG_DCACHE_WORD_ACCESS */
++
++#endif /* _ASM_WASM_WORD_AT_A_TIME_H */
