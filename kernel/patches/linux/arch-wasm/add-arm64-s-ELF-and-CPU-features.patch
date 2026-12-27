@@ -24,7 +24,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/elf.h   |  75 ++++++++++++
  arch/wasm/include/asm/hwcap.h |  25 ++++
- arch/wasm/kernel/cpu.c        | 219 ++++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/cpu.c        | 220 ++++++++++++++++++++++++++++++++++
  3 files changed, 319 insertions(+)
  create mode 100644 arch/wasm/include/asm/elf.h
  create mode 100644 arch/wasm/include/asm/hwcap.h
@@ -144,7 +144,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,220 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -200,6 +200,7 @@ new file mode 100644
 +	{ "asimdhp",	HWCAP_ASIMDHP,	KW_ISA_FP16 },
 +	{ "cpuid",	HWCAP_CPUID,	0 },	/* only if KW_HWCAP_CPUID */
 +	{ "jscvt",	HWCAP_JSCVT,	KW_ISA_JSCVT },
++	{ "fcma",	HWCAP_FCMA,	KW_ISA_FCMA },
 +	{ "lrcpc",	HWCAP_LRCPC,	KW_ISA_LRCPC },
 +	{ "sha3",	HWCAP_SHA3,	KW_ISA_SHA3 },
 +	{ "asimddp",	HWCAP_ASIMDDP,	KW_ISA_DOTPROD,	"dotprod" },

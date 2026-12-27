@@ -201,6 +201,7 @@ static const struct a64_feat {
 	{ "asimdhp", 1UL << 10, 1, 0x0e401400 },	/* fadd v0.4h, v0.4h, v0.4h */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
+	{ "fcma",  1UL << 14, 1, 0x6ec1e400 },	/* fcadd v0.2d, v0.2d, v1.2d, #90 */
 	{ "lrcpc", 1UL << 15, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
 	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
@@ -442,10 +443,12 @@ static void isa_checks(void)
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
 		unsigned long isar1 = MRS(id_aa64isar1_el1), want_isar1 = (hwcap & (1UL << 13)) >> 1;
 
+		if (hwcap & (1UL << 14))
+			want_isar1 |= 1UL << 16;
 		if (hwcap & (1UL << 15))
 			want_isar1 |= (hwcap & (1UL << 26) ? 2UL : 1UL) << 20;
 		CHECK(isar1 == want_isar1 && !(hwcap & (1UL << 15)) == !(hwcap & (1UL << 26)),
-		      "ID_AA64ISAR1_EL1 %#lx matches AT_HWCAP (want %#lx: JSCVT, LRCPC); lrcpc and ilrcpc together",
+		      "ID_AA64ISAR1_EL1 %#lx matches AT_HWCAP (want %#lx: JSCVT, FCMA, LRCPC); lrcpc and ilrcpc together",
 		      isar1, want_isar1);
 		if (hwcap & (1UL << 3))
 			want_isar0 |= (hwcap & (1UL << 4) ? 2UL : 1UL) << 4;

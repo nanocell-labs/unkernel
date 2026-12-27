@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+#
+# Pull Request CI: builds all Wasm kernel bundles and distro images and runs
+# the full resilient test suite (every testcase runs even when an individual
+# testcase fails; the step exits non-zero at the end iff any testcase failed).
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build & Test
+    uses: ./.github/workflows/build-and-test.yml
+    with:
+      pack: false
