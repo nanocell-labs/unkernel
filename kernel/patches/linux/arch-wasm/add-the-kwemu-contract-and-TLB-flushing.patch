@@ -23,7 +23,7 @@ compile (kwemu's jit_busy), which flushes before it next runs user code.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/cacheflush.h  |  22 +
- arch/wasm/include/asm/kw_emu.h      | 284 ++++++++++++
+ arch/wasm/include/asm/kw_emu.h      | 285 ++++++++++++
  arch/wasm/include/asm/kwcpu.h       |  44 ++
  arch/wasm/include/asm/mmu_context.h |  31 ++
  arch/wasm/include/asm/tlbflush.h    |  39 ++
@@ -71,7 +71,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,285 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -319,6 +319,7 @@ new file mode 100644
 +					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
 +#define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
 +					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
++#define KW_ISA_FCMA	(1ULL << 12)	/* FCADD, FCMLA vector and by element (HWCAP_FCMA) */
 +
 +/* The KW_ISA_* features this kwemu build implements. */
 +uint64_t kw_isa_supported(void);

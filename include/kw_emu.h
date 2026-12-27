@@ -245,6 +245,7 @@ uint32_t kw_abi_version(void);
 					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
 #define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
 					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
+#define KW_ISA_FCMA	(1ULL << 12)	/* FCADD, FCMLA vector and by element (HWCAP_FCMA) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);
