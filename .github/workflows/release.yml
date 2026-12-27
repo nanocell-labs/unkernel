@@ -432,12 +432,14 @@ jobs:
             tgz="$(cd "$stage" && npm pack --pack-destination "$PWD" | tail -1)"
             mv "$stage/$tgz" "$dest_file"
 
-            if tar -tzf "$dest_file" | grep -E '\.(erofs|ext4|tar|cpio)$|virgl|kwvk-naga'; then
+            local tar_list
+            tar_list="$(tar -tzf "$dest_file")"
+            if grep -E '\.(erofs|ext4|tar|cpio)$|virgl|kwvk-naga' <<< "$tar_list"; then
               echo "::error::$dest_file carries unexpected distro/GPU/Vulkan files"
               exit 1
             fi
             for required in package/dist/unkernel.wasm package/dist/unkernel-headless.wasm package/dist/unkernel-micro.wasm package/dist/SHA256SUMS; do
-              if ! tar -tzf "$dest_file" | grep -qxF "$required"; then
+              if ! grep -qxF "$required" <<< "$tar_list"; then
                 echo "::error::$dest_file is missing $required"
                 exit 1
               fi
