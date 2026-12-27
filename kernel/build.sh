@@ -11,7 +11,7 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|headless|micro|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|distro|stats|patches|all]  (default: all)
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -101,8 +101,9 @@
 #   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
-#   KOUT_HEADLESS=dir  Headless kernel build output (default: vendor/build/kernel-headless)
-#   KOUT_MICRO=dir     Micro kernel build output (default: vendor/build/kernel-micro)
+#   KOUT_HEADLESS=dir      Headless UP kernel build output (default: vendor/build/kernel-headless)
+#   KOUT_HEADLESS_SMP=dir  Headless SMP kernel build output (default: vendor/build/kernel-headless-smp)
+#   KOUT_MICRO=dir         Micro kernel build output (default: vendor/build/kernel-micro)
 #   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
 #   WASM_OPT=path  wasm-opt for the 32-bit lowering (default: vendor/toolchain/binaryen,
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
@@ -134,6 +135,7 @@ base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
 distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
 kout_smp="${KOUT_SMP:-$build/kernel-smp}"
 kout_headless="${KOUT_HEADLESS:-$build/kernel-headless}"
+kout_headless_smp="${KOUT_HEADLESS_SMP:-$build/kernel-headless-smp}"
 kout_micro="${KOUT_MICRO:-$build/kernel-micro}"
 toolchain="$vendor/toolchain/bin"
 
@@ -262,7 +264,7 @@ kwemu_jit_flag() {
 # its own prefix, as a stats library is, so zig-out keeps the normal one.
 kwemu_obj() {
 	local prefix="$root/zig-out" flags=() k="${KWEMU:-}"
-	if [ "$1" = smp ]; then
+	if [ "$1" = smp ] || [ "$1" = headless-smp ]; then
 		prefix="$build/kwemu-smp"
 		flags=(-Dkwemu-atomics=true)
 		k="${KWEMU_SMP:-}"
@@ -359,19 +361,24 @@ check_config() {
 	fi
 }
 
-# build_kernel [up|smp|headless|micro]: the UP kernel (kw_defconfig) into KOUT,
-# the SMP kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into
-# KOUT_SMP, the headless sandbox kernel (kw_headless_defconfig) into
-# KOUT_HEADLESS, or the ultra-lean micro kernel (kw_micro_defconfig) into
-# KOUT_MICRO, from the same tree, then lowered (vmlinux32.wasm).
+# build_kernel [up|smp|headless|headless-smp|micro]: the UP kernel (kw_defconfig)
+# into KOUT, the SMP kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into
+# KOUT_SMP, the headless sandbox kernel (kw_headless_defconfig) into KOUT_HEADLESS,
+# the headless SMP kernel (kw_headless_defconfig + kernel/config/kw_headless_smp.config,
+# kwemu with atomics) into KOUT_HEADLESS_SMP, or the ultra-lean micro kernel
+# (kw_micro_defconfig) into KOUT_MICRO, from the same tree, then lowered (vmlinux32.wasm).
 build_kernel() {
-	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) f stale= kwemu
+	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) extra_frags=() f stale= kwemu
 	if [ "$variant" = smp ]; then
 		out="$kout_smp"
 		frags+=(kw_smp.config)
 	elif [ "$variant" = headless ]; then
 		out="$kout_headless"
 		frags=(kw_headless_defconfig)
+	elif [ "$variant" = headless-smp ]; then
+		out="$kout_headless_smp"
+		frags=(kw_headless_defconfig)
+		extra_frags=("$root/kernel/config/kw_headless_smp.config")
 	elif [ "$variant" = micro ]; then
 		out="$kout_micro"
 		frags=(kw_micro_defconfig)
@@ -402,9 +409,22 @@ build_kernel() {
 	for f in "${frags[@]}"; do
 		[ "$ksrc/arch/wasm/configs/$f" -nt "$out/.config" ] && stale=1
 	done
+	if [ ${#extra_frags[@]} -gt 0 ]; then
+		for f in "${extra_frags[@]}"; do
+			[ "$f" -nt "$out/.config" ] && stale=1
+		done
+	fi
 	if [ -n "$stale" ]; then
 		"${make_cmd[@]}" "${frags[@]}"
-		check_config "$out" "${frags[@]}" || exit 1
+		if [ ${#extra_frags[@]} -gt 0 ]; then
+			cp "$out/.config" "$out/.config.base"
+			bash "$ksrc/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config.base" "${extra_frags[@]}"
+			rm -f "$out/.config.base"
+			"${make_cmd[@]}" olddefconfig
+			check_config "$out" "${frags[@]}" "${extra_frags[@]}" || exit 1
+		else
+			check_config "$out" "${frags[@]}" || exit 1
+		fi
 	fi
 	"${make_cmd[@]}" -j"$jobs" vmlinux
 	echo "kernel ($variant): $out/vmlinux"
@@ -455,7 +475,9 @@ find_wasm_opt() {
 lower_kernel() {
 	local k="${1:-$kout}" variant="${2:-}" wasm_opt preset="${KW_WASM_OPT_PRESET:-}"
 	if [ -z "$variant" ]; then
-		if [ "$k" = "$kout_smp" ] || grep -qx 'CONFIG_SMP=y' "$k/.config" 2>/dev/null; then
+		if [ "$k" = "$kout_headless_smp" ]; then
+			variant=headless-smp
+		elif [ "$k" = "$kout_smp" ] || grep -qx 'CONFIG_SMP=y' "$k/.config" 2>/dev/null; then
 			variant=smp
 		elif [ "$k" = "$kout_micro" ]; then
 			variant=micro
@@ -466,8 +488,10 @@ lower_kernel() {
 		fi
 	fi
 	if [ -z "$preset" ]; then
-		if [ "$variant" = micro ] || [ "$variant" = headless ]; then
+		if [ "$variant" = micro ]; then
 			preset=strip-Os-pgo
+		elif [ "$variant" = headless ]; then
+			preset=strip-O3-pgo
 		else
 			preset=O3-pgo
 		fi
@@ -515,13 +539,26 @@ lower_kernel() {
 		# is absent, or node is unavailable. -g keeps the name section; pass
 		# --enable-threads ONLY on SMP so UP never emits +atomics in target_features.
 		local opt_flags=(-g --memory64-lowering --table64-lowering -O2)
-		if [ "$variant" = smp ]; then
+		if [ "$variant" = smp ] || [ "$variant" = headless-smp ]; then
 			opt_flags+=(--enable-threads)
 		fi
 		"$wasm_opt" "$k/vmlinux" "${opt_flags[@]}" -o "$k/vmlinux32.wasm.tmp"
 		mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
 		echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
 	fi
+}
+
+# Wrap a lowered vmlinux32.wasm with Wasm 3.0 stack-switching continuations
+# (kernel/tools/stack-switch-wrap.mjs), eliminating unkernel.wasm_switch_to
+# (and unkernel.wasm_stack_drop on SMP) and exporting kw_vcpu_cont_run.
+wrap_stack_switch() {
+	local in_wasm="$1" out_wasm="$2" wrap_args=()
+	[ -f "$in_wasm" ] || { echo "wrap_stack_switch: no $in_wasm" >&2; return 1; }
+	if command -v wasm-tools >/dev/null 2>&1; then
+		wrap_args+=(--verify)
+	fi
+	node "$root/kernel/tools/stack-switch-wrap.mjs" "$in_wasm" -o "$out_wasm" "${wrap_args[@]}"
+	echo "kernel (stack-switching): $out_wasm"
 }
 
 # The bundle's SMP options (bundle.mjs): the SMP kernel and the file that
@@ -653,6 +690,11 @@ headless)
 	build_kernel headless
 	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-headless.wasm "$kout_headless/vmlinux32.wasm" || true
 	;;
+headless-cont)
+	build_kernel headless-smp
+	wrap_stack_switch "$kout_headless_smp/vmlinux32.wasm" "$kout_headless_smp/vmlinux32-cont.wasm"
+	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-headless-cont.wasm "$kout_headless_smp/vmlinux32-cont.wasm" || true
+	;;
 micro)
 	build_kernel micro
 	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-micro.wasm "$kout_micro/vmlinux32.wasm" || true
@@ -661,6 +703,7 @@ lower)
 	lower_kernel "$kout" up
 	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp" smp; fi
 	if [ -f "$kout_headless/vmlinux" ]; then lower_kernel "$kout_headless" headless; fi
+	if [ -f "$kout_headless_smp/vmlinux" ]; then lower_kernel "$kout_headless_smp" headless-smp; fi
 	if [ -f "$kout_micro/vmlinux" ]; then lower_kernel "$kout_micro" micro; fi
 	refresh_bundle
 	;;
@@ -684,5 +727,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|headless|micro|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
 esac
