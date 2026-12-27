@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 #
-# Reusable build, distro, and resilient smoke-test workflow shared by:
+# Reusable fast parallel build, distro, and resilient smoke-test workflow shared by:
 #   - .github/workflows/ci.yml      (PR checks: build + run all testcases)
 #   - .github/workflows/release.yml (releases: build + run all testcases + pack)
+#
+# Pipeline architecture:
+#   1. prepare:      toolchain (cached), linux-src (patched once & cached),
+#                    fast `zig build kwemu-lib` (UP + SMP), datadisk + base initramfs
+#   2. build-kernel: 5-way parallel matrix (up, smp, headless, headless-smp, micro)
+#                    with `ccache` + per-variant incremental kernel-out cache
+#   3. bundle-test:  bundles all 4 Wasm variants, builds Alpine + Debian in parallel,
+#                    runs all 21 testcases concurrently via `kernel/tools/ci-test.sh`
+#                    (collecting every failure before exiting), and optionally packs
+#                    release artifacts when `inputs.pack == true`.
 name: Build and Test
 
 on:
@@ -26,23 +36,22 @@ defaults:
     shell: bash
 
 jobs:
-  build-and-test:
-    name: Build Wasm bundles, distros, and run test suite
-    # The repository variable RELEASE_RUNNER names a larger runner (more
-    # cores for the wasm-ld and kernel builds), if one is set up.
+  prepare:
+    name: Prepare toolchain, linux-src, kwemu libs, and base initramfs
     runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 240
+    timeout-minutes: 120
     env:
-      # The base build then writes base.cpio, which the bundles get, without
-      # kwtest, abitest and kwbench. The kwtest/abitest steps boot the bundles
-      # with base-test.cpio instead: the same initramfs plus the test programs.
       KW_RELEASE: "1"
+    outputs:
+      linux: ${{ steps.keys.outputs.linux }}
+      llvm: ${{ steps.keys.outputs.llvm }}
+      clang: ${{ steps.keys.outputs.clang }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install clang 22, wasm-tools, and host tools
+      - name: Install clang 22 and host tools
         run: |
           sudo install -d -m 0755 /etc/apt/keyrings
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
@@ -50,12 +59,8 @@ jobs:
             sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch pkg-config
+            clang-22 lld-22 llvm-22 cmake ninja-build e2fsprogs patch pkg-config
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
-          WASM_TOOLS_VER=1.264.0
-          curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz" |
-            sudo tar -xzf - --strip-components=1 -C /usr/local/bin "wasm-tools-${WASM_TOOLS_VER}-x86_64-linux/wasm-tools"
-          wasm-tools --version
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -66,13 +71,6 @@ jobs:
           node-version: 26
           package-manager-cache: false
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          cache: true
-
-      - name: Check prerequisites
-        run: ./setup.sh --check
-
       - name: Cache keys
         id: keys
         run: |
@@ -82,9 +80,6 @@ jobs:
             echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
 
-      # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present and its
-      # stamp (.llvm-patches) matching kernel/patches/llvm, build.sh skips
-      # the toolchain step; lld is linked statically against LLVM.
       - name: Restore toolchain
         id: toolchain
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -122,8 +117,6 @@ jobs:
           key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
           restore-keys: downloads-
 
-      # Exact key only: build.sh never re-applies the series on an existing
-      # kw-arm64-user branch, so a tree with other patches must not be restored.
       - name: Restore the kernel tree
         id: linux-src
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -131,43 +124,15 @@ jobs:
           path: vendor/src/linux-wasm-kernel
           key: linux-src-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/patches/linux/**') }}
 
-      # Only from a build of the same tree (exact linux-src key above), so
-      # file times order correctly and make rebuilds what changed.
-      - name: Restore the kernel build
-        id: kernel-out
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            vendor/build/kernel
-            vendor/build/kernel-smp
-            vendor/build/kernel-headless
-            vendor/build/kernel-headless-smp
-            vendor/build/kernel-micro
-          key: kernel-out-v2-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**', 'kernel/config/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
-          restore-keys: |
-            kernel-out-v2-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**', 'kernel/config/**') }}-
-            kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-
-
-      - name: Drop a kernel build that does not match the tree
-        if: steps.linux-src.outputs.cache-hit != 'true'
-        run: rm -rf vendor/build/kernel vendor/build/kernel-smp vendor/build/kernel-headless vendor/build/kernel-headless-smp vendor/build/kernel-micro
-
-      # Build kwemu for a baseline CPU so runner CPU variation does not
-      # invalidate the Zig cache.
-      - name: Build kwemu (UP + SMP)
+      # Build only libkwemu.a + kw_emu.h (skips native libs, harnesses, and A64 C guests).
+      - name: Build kwemu libraries (UP + SMP)
         run: |
-          zig build -Dkwemu-jit=true -Dcpu=baseline
-          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+          zig build kwemu-lib -Dkwemu-jit=true -Dcpu=baseline
+          zig build kwemu-lib -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+          ls -lh zig-out/lib/libkwemu.a vendor/build/kwemu-smp/lib/libkwemu.a
 
-      # Build UP + SMP kernels first so the patched Linux tree can be cached
-      # right away.
-      - name: Build UP and SMP kernels
-        env:
-          KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
-          KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
-        run: |
-          kernel/build.sh kernel
-          kernel/build.sh smp
+      - name: Prepare patched Linux kernel tree
+        run: kernel/build.sh linux-src
 
       - name: Save the kernel tree
         if: steps.linux-src.outputs.cache-hit != 'true'
@@ -176,38 +141,259 @@ jobs:
           path: vendor/src/linux-wasm-kernel
           key: ${{ steps.linux-src.outputs.cache-primary-key }}
 
-      # Needed to run guest/tools/vm-run.ts (Debian apt cache build) and the
-      # smoke test harness (js/cli.ts, test/kpatch.test.ts, test/distro.test.ts).
-      - name: Install npm dependencies (for build & smoke-test scripts)
-        run: pnpm install --frozen-lockfile
-
-      # Build datadisk template and base initramfs first so unkernel.wasm,
-      # unkernel-headless.wasm, and unkernel-micro.wasm all embed base.cpio
-      # and kwdata.kwsparse.gz.
-      - name: Build data disk template and base bundle (UP + SMP)
-        env:
-          KW_SMP: "1" # unkernel.wasm must carry the SMP patch
+      # Build Binaryen cache + datadisk + base initramfs (base.cpio & base-test.cpio)
+      # once here so parallel kernel jobs and bundle-test reuse them directly.
+      - name: Build datadisk template and base initramfs
         run: |
+          kernel/build.sh binaryen
           kernel/build.sh datadisk
-          kernel/build.sh base
+          guest/build.sh base
+          ls -lh vendor/build/disk/kwdata.kwsparse.gz \
+                 vendor/build/initramfs/base.cpio \
+                 vendor/build/initramfs/base-test.cpio
 
-      # Optional Wave-18 Whole-ELF AOT pack for guest BusyBox (busybox.aot).
-      # Guarded with --optional because kwemu/build.zig.zon does not vendor
-      # tools/elf-aot/ inside the Zig dependency cache; runs automatically when
-      # KWEMU_ELF_AOT_DIR / KWEMU_ELF_AOT_PACK or a sibling ../kwemu checkout is present.
-      - name: Build optional busybox.aot (when kwemu/tools/elf-aot is available)
+      - name: Save downloads (after base & Binaryen)
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/downloads
+          key: downloads-base-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-prepare
+          path: |
+            zig-out/lib/libkwemu.a
+            zig-out/include/kw_emu.h
+            vendor/build/kwemu-smp/lib/libkwemu.a
+            vendor/build/disk/kwdata.kwsparse.gz
+            vendor/build/initramfs/base.cpio
+            vendor/build/initramfs/base-test.cpio
+          if-no-files-found: error
+          retention-days: 1
+
+  build-kernel:
+    name: Build kernel (${{ matrix.variant }})
+    needs: prepare
+    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: up
+            out_dir: vendor/build/kernel
+          - variant: smp
+            out_dir: vendor/build/kernel-smp
+          - variant: headless
+            out_dir: vendor/build/kernel-headless
+          - variant: headless-smp
+            out_dir: vendor/build/kernel-headless-smp
+          - variant: micro
+            out_dir: vendor/build/kernel-micro
+    env:
+      KW_RELEASE: "1"
+      KW_CCACHE: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESSION: "true"
+      CCACHE_COMPILERCHECK: "content"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang 22, ccache, wasm-tools, and kernel build tools
         run: |
-          kernel/build.sh busybox-aot --optional
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 ccache flex bison bc m4 patch pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+          WASM_TOOLS_VER=1.264.0
+          curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz" |
+            sudo tar -xzf - --strip-components=1 -C /usr/local/bin "wasm-tools-${WASM_TOOLS_VER}-x86_64-linux/wasm-tools"
+          wasm-tools --version
 
-      - name: Build headless, headless-cont (Wasm 3.0 stack-switching SMP), and micro kernels and bundles
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Restore toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/lld22/bin/lld
+            vendor/toolchain/bin
+          key: toolchain-${{ runner.os }}-${{ needs.prepare.outputs.llvm }}-${{ hashFiles('kernel/patches/llvm/**') }}
+          restore-keys: toolchain-${{ runner.os }}-${{ needs.prepare.outputs.llvm }}-${{ needs.prepare.outputs.clang }}-${{ hashFiles('kernel/patches/llvm/**') }}
+
+      - name: Restore downloads (for Binaryen)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/downloads
+          key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
+          restore-keys: |
+            downloads-base-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
+            downloads-
+
+      - name: Restore patched Linux kernel tree
+        id: linux-src
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/src/linux-wasm-kernel
+          key: linux-src-${{ needs.prepare.outputs.linux }}-${{ hashFiles('kernel/patches/linux/**') }}
+
+      - name: Restore ccache (${{ matrix.variant }})
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-v1-${{ needs.prepare.outputs.clang }}-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ needs.prepare.outputs.clang }}-${{ matrix.variant }}-
+            ccache-v1-${{ needs.prepare.outputs.clang }}-
+
+      - name: Restore incremental kernel build (${{ matrix.variant }})
+        id: kernel-out
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.out_dir }}
+          key: kernel-out-v3-${{ matrix.variant }}-${{ needs.prepare.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**', 'kernel/config/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
+          restore-keys: |
+            kernel-out-v3-${{ matrix.variant }}-${{ needs.prepare.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**', 'kernel/config/**') }}-
+
+      - name: Drop kernel build if tree cache missed
+        if: steps.linux-src.outputs.cache-hit != 'true'
+        run: rm -rf "${{ matrix.out_dir }}"
+
+      - name: Download prepared kwemu libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-prepare
+          path: .
+
+      - name: Build and lower kernel (${{ matrix.variant }})
         env:
-          KW_SMP: "1" # unkernel-headless.wasm must carry the headless SMP patch
           KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
           KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
         run: |
-          kernel/build.sh headless
-          kernel/build.sh headless-cont
-          kernel/build.sh micro
+          ccache -z || true
+          kernel/build.sh variant "${{ matrix.variant }}"
+          ccache -s || true
+          ls -lh "${{ matrix.out_dir }}"/vmlinux32*.wasm
+
+      - name: Save ccache (${{ matrix.variant }})
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Save incremental kernel build (${{ matrix.variant }})
+        if: steps.kernel-out.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.out_dir }}
+          key: ${{ steps.kernel-out.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-kernel-${{ matrix.variant }}
+          path: ${{ matrix.out_dir }}/vmlinux32*.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  bundle-and-test:
+    name: Bundle Wasm kernels, build distros, and run test suite
+    needs: [prepare, build-kernel]
+    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    env:
+      KW_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools for distro images
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            e2fsprogs m4 patch pkg-config
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+
+      - name: Install npm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Restore downloads
+        id: downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/downloads
+          key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
+          restore-keys: |
+            downloads-base-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'vk/pins.sh') }}
+            downloads-
+
+      - name: Restore erofs-utils toolchain cache
+        id: erofs-utils
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/toolchain/erofs-utils*
+          key: erofs-utils-${{ runner.os }}-${{ hashFiles('guest/tools/pins.sh', 'guest/tools/erofs-utils.sh', 'guest/tools/erofs-utils-patches/**') }}
+
+      - name: Download prepared initramfs, datadisk, and all 5 kernels
+        run: mkdir -p vendor/build/kernel vendor/build/kernel-smp vendor/build/kernel-headless vendor/build/kernel-headless-smp vendor/build/kernel-micro
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-prepare
+          path: .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-kernel-up
+          path: vendor/build/kernel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-kernel-smp
+          path: vendor/build/kernel-smp
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-kernel-headless
+          path: vendor/build/kernel-headless
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-kernel-headless-smp
+          path: vendor/build/kernel-headless-smp
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-kernel-micro
+          path: vendor/build/kernel-micro
+
+      - name: Bundle all Wasm kernels (UP+SMP, headless+SMP, headless-cont, micro)
+        env:
+          KW_SMP: "1"
+        run: |
+          kernel/build.sh bundle-all
+          kernel/build.sh busybox-aot --optional
           ls -lh vendor/build/bundle/unkernel.wasm \
                  vendor/build/bundle/unkernel-headless.wasm \
                  vendor/build/bundle/unkernel-headless-cont.wasm \
@@ -219,34 +405,45 @@ jobs:
                     vendor/build/bundle/unkernel-headless-cont.wasm \
                     vendor/build/bundle/unkernel-micro.wasm
 
-      - name: Save the kernel build
-        if: steps.kernel-out.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            vendor/build/kernel
-            vendor/build/kernel-smp
-            vendor/build/kernel-headless
-            vendor/build/kernel-headless-smp
-            vendor/build/kernel-micro
-          key: ${{ steps.kernel-out.outputs.cache-primary-key }}
-
-      # Build Alpine and Debian distro images independently so a failure in one
-      # does not prevent saving downloads or running the full test suite. Any
-      # build failure is reported and aggregated by the test suite step below.
-      - name: Build the distro images
+      # Pre-build erofs-utils once before launching Alpine & Debian in parallel
+      # so the two distro builds never race on compiling mkfs.erofs or writing
+      # distros.json (guest/build.sh index runs once after both finish).
+      - name: Build Alpine and Debian distro images in parallel
         id: distro
         run: |
           set +e
-          start_a="$SECONDS"
-          kernel/build.sh distro alpine 2>&1 | tee distro-alpine.log
-          rc_a=${PIPESTATUS[0]}
-          elapsed_a=$((SECONDS - start_a))
+          guest/tools/erofs-utils.sh >/dev/null
 
-          start_d="$SECONDS"
-          kernel/build.sh distro debian 2>&1 | tee distro-debian.log
-          rc_d=${PIPESTATUS[0]}
-          elapsed_d=$((SECONDS - start_d))
+          (
+            s="$SECONDS"
+            KW_DISTRO=alpine KW_DISTRO_DIR="$PWD/guest/distro/alpine" guest/distro/alpine/build.sh >distro-alpine.log 2>&1
+            rc=$?
+            printf '%s\n%s\n' "$rc" "$((SECONDS - s))" >distro-alpine.meta
+          ) &
+          pid_a=$!
+
+          (
+            s="$SECONDS"
+            KW_DISTRO=debian KW_DISTRO_DIR="$PWD/guest/distro/debian" guest/distro/debian/build.sh >distro-debian.log 2>&1
+            rc=$?
+            printf '%s\n%s\n' "$rc" "$((SECONDS - s))" >distro-debian.meta
+          ) &
+          pid_d=$!
+
+          wait "$pid_a" || true
+          wait "$pid_d" || true
+
+          echo "::group::distro-build-alpine log"
+          cat distro-alpine.log || true
+          echo "::endgroup::"
+          echo "::group::distro-build-debian log"
+          cat distro-debian.log || true
+          echo "::endgroup::"
+
+          rc_a="$(sed -n '1p' distro-alpine.meta 2>/dev/null || echo 1)"
+          elapsed_a="$(sed -n '2p' distro-alpine.meta 2>/dev/null || echo 0)"
+          rc_d="$(sed -n '1p' distro-debian.meta 2>/dev/null || echo 1)"
+          elapsed_d="$(sed -n '2p' distro-debian.meta 2>/dev/null || echo 0)"
 
           guest/build.sh index || true
 
@@ -266,6 +463,13 @@ jobs:
             echo "debian_apt_cache=$apt_cache"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Save erofs-utils toolchain cache
+        if: steps.erofs-utils.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/toolchain/erofs-utils*
+          key: ${{ steps.erofs-utils.outputs.cache-primary-key }}
+
       - name: Save downloads
         if: steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -278,6 +482,7 @@ jobs:
       # non-zero at the end iff any testcase failed.
       - name: Run full test suite (collect all testcase results)
         env:
+          CI_TEST_JOBS: "2"
           DISTRO_ALPINE_STATUS: ${{ steps.distro.outputs.alpine_status }}
           DISTRO_ALPINE_RC: ${{ steps.distro.outputs.alpine_rc }}
           DISTRO_ALPINE_ELAPSED: ${{ steps.distro.outputs.alpine_elapsed }}
