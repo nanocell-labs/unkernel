@@ -10,15 +10,15 @@ kwvsock, kwaccel, kwemu, page_reporting, netfilter/nftables/tcp, cgroups,
 namespaces, seccomp, landlock, and io_uring, composable with kw_smp.config.
 Leaves kw_defconfig and kw_smp.config unchanged.
 ---
- arch/wasm/configs/kw_headless_defconfig | 147 ++++++++++++++++++++++++
- 1 file changed, 147 insertions(+)
+ arch/wasm/configs/kw_headless_defconfig | 152 ++++++++++++++++++++++++
+ 1 file changed, 152 insertions(+)
  create mode 100644 arch/wasm/configs/kw_headless_defconfig
 
 diff --git a/arch/wasm/configs/kw_headless_defconfig b/arch/wasm/configs/kw_headless_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_headless_defconfig
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,152 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +# unkernel lean headless sandbox config: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# Strips display/GPU/audio/camera/input/HID/USB/BT/serial/removable-FS/swap/io_uring/
@@ -81,6 +81,7 @@ new file mode 100644
 +# CONFIG_NF_CT_PROTO_SCTP is not set
 +CONFIG_NF_CONNTRACK_HASHSIZE=1024
 +# CONFIG_IP_ADVANCED_ROUTER is not set
++# CONFIG_INET_DIAG is not set
 +# CONFIG_UNIX_DIAG is not set
 +# CONFIG_PACKET_DIAG is not set
 +# CONFIG_NETLINK_DIAG is not set
@@ -166,3 +167,7 @@ new file mode 100644
 +# CONFIG_MQ_IOSCHED_KYBER is not set
 +CONFIG_PAGE_BLOCK_MAX_ORDER=6
 +CONFIG_PAGE_REPORTING=y
++# CONFIG_IOMMU_SUPPORT is not set
++# CONFIG_DEVMEM is not set
++# CONFIG_BLOCK_LEGACY_AUTOLOAD is not set
++# CONFIG_LDISC_AUTOLOAD is not set
