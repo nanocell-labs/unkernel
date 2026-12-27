@@ -3,22 +3,24 @@
 #
 # Release: build the WebAssembly kernel bundles and distro images from source:
 #   - patched wasm-ld
-#   - UP, SMP, headless, and micro kernels
+#   - UP, SMP, headless, headless-SMP (Wasm 3.0 stack-switching), and micro kernels
 #   - data disk template + base initramfs
 #   - single-file kernel bundles:
-#       * unkernel.wasm          (full UP kernel + embedded SMP patch)
-#       * unkernel-headless.wasm (lean headless container/server kernel, UP)
-#       * unkernel-micro.wasm    (ultra-lean micro-sandbox kernel, UP)
+#       * unkernel.wasm               (full UP kernel + embedded SMP patch)
+#       * unkernel-headless.wasm      (lean headless container/server kernel, UP)
+#       * unkernel-headless-cont.wasm (lean headless SMP kernel wrapped with Wasm 3.0 stack switching)
+#       * unkernel-micro.wasm         (ultra-lean micro-sandbox kernel, UP)
 #   - distro images (alpine.erofs, debian.erofs) and distros.json
 #   - SHA256SUMS across all release assets
 #
-# Smoke-tests the kernels (kwtest JIT/no-JIT/SMP, abitest across UP/SMP/headless/micro,
-# kpatch, and distro boot tests), packs pure-Wasm asset packages (no JS SDK, no GL/Vulkan,
-# no web page assets) for:
+# Smoke-tests the kernels (kwtest JIT/no-JIT/SMP, abitest across UP/SMP/headless/headless-smp/micro,
+# stack-switch bundle structural verification, kpatch, and distro boot tests), packs pure-Wasm
+# asset packages (no JS SDK, no GL/Vulkan, no web page assets) for:
 #   - npm:             @nanocell/unkernel      (dist/unkernel*.wasm + dist/SHA256SUMS)
 #   - GitHub Packages: @nanocell-labs/unkernel (dist/unkernel*.wasm + dist/SHA256SUMS)
 # and publishes a GitHub Release with unkernel.wasm, unkernel-headless.wasm,
-# unkernel-micro.wasm, distros.json, *.erofs, unkernel.tgz, SHA256SUMS, and THIRD-PARTY.md.
+# unkernel-headless-cont.wasm, unkernel-micro.wasm, distros.json, *.erofs,
+# unkernel.tgz, SHA256SUMS, and THIRD-PARTY.md.
 #
 # Runs:
 #   - by hand from main (Actions > Release > Run workflow): a release with
@@ -223,6 +225,7 @@ jobs:
             vendor/build/kernel
             vendor/build/kernel-smp
             vendor/build/kernel-headless
+            vendor/build/kernel-headless-smp
             vendor/build/kernel-micro
           key: kernel-out-v2-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**', 'kernel/config/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
           restore-keys: |
@@ -231,7 +234,7 @@ jobs:
 
       - name: Drop a kernel build that does not match the tree
         if: steps.linux-src.outputs.cache-hit != 'true'
-        run: rm -rf vendor/build/kernel vendor/build/kernel-smp vendor/build/kernel-headless vendor/build/kernel-micro
+        run: rm -rf vendor/build/kernel vendor/build/kernel-smp vendor/build/kernel-headless vendor/build/kernel-headless-smp vendor/build/kernel-micro
 
       # Build kwemu for a baseline CPU so runner CPU variation does not
       # invalidate the Zig cache.
@@ -272,19 +275,23 @@ jobs:
           kernel/build.sh datadisk
           kernel/build.sh base
 
-      - name: Build headless and micro kernels and bundles
+      - name: Build headless, headless-cont (Wasm 3.0 stack-switching SMP), and micro kernels and bundles
         env:
           KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
         run: |
           kernel/build.sh headless
+          kernel/build.sh headless-cont
           kernel/build.sh micro
           ls -lh vendor/build/bundle/unkernel.wasm \
                  vendor/build/bundle/unkernel-headless.wasm \
+                 vendor/build/bundle/unkernel-headless-cont.wasm \
                  vendor/build/bundle/unkernel-micro.wasm \
                  vendor/build/initramfs/base.cpio \
                  vendor/build/initramfs/base-test.cpio
           sha256sum vendor/build/bundle/unkernel.wasm \
                     vendor/build/bundle/unkernel-headless.wasm \
+                    vendor/build/bundle/unkernel-headless-cont.wasm \
                     vendor/build/bundle/unkernel-micro.wasm
 
       - name: Save the kernel build
@@ -295,6 +302,7 @@ jobs:
             vendor/build/kernel
             vendor/build/kernel-smp
             vendor/build/kernel-headless
+            vendor/build/kernel-headless-smp
             vendor/build/kernel-micro
           key: ${{ steps.kernel-out.outputs.cache-primary-key }}
 
@@ -353,7 +361,7 @@ jobs:
             --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
           grep -q 'kwtest: 0 failure(s)' kwtest.log
 
-      - name: abitest (UP, SMP, headless, micro)
+      - name: abitest (UP, SMP, headless, headless-smp, micro)
         run: |
           for cpus in 1 2; do
             node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
@@ -365,6 +373,78 @@ jobs:
               --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
             grep -q 'abitest: 0 failure(s)' abitest.log
           done
+          node js/cli.ts --timeout 300 --smp 2 --kernel vendor/build/kernel-headless-smp/vmlinux32.wasm --initrd base-test \
+            --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
+          grep -q 'abitest: 0 failure(s)' abitest.log
+
+      - name: Verify Wasm 3.0 stack-switching bundle (unkernel-headless-cont.wasm)
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import {
+              KW_VCPU_CONT_RUN_EXPORT,
+              KW_CONT_DROP_TASK_EXPORT,
+              KW_CONT_ACTIVE_COUNT_EXPORT,
+              KW_CONT_POOL_COUNT_EXPORT,
+              KW_STACK_SWITCH_CUSTOM_SECTION,
+              KW_STACK_SWITCH_MAGIC,
+              KW_STACK_SWITCH_FORMAT_VERSION,
+              FLAG_HAS_STACK_DROP,
+              FLAG_HAS_SECONDARY_ENTRY,
+              FLAG_HAS_SYMMETRIC_SWITCH,
+              FLAG_HAS_LIFO_RECYCLE_POOL,
+              inspectModule,
+            } from "./kernel/tools/stack-switch-wrap.mjs";
+
+            const bytes = readFileSync("vendor/build/bundle/unkernel-headless-cont.wasm");
+            const info = inspectModule(bytes);
+            const fail = (m) => { console.error(`::error::unkernel-headless-cont.wasm: ${m}`); process.exit(1); };
+
+            for (const exp of [
+              KW_VCPU_CONT_RUN_EXPORT,
+              KW_CONT_DROP_TASK_EXPORT,
+              KW_CONT_ACTIVE_COUNT_EXPORT,
+              KW_CONT_POOL_COUNT_EXPORT,
+              "_start",
+              "ret_from_fork",
+              "kw_resume",
+              "kw_secondary_entry",
+              "kw_secondary_resume",
+            ]) {
+              if (!info.exports.some((e) => e.name === exp)) fail(`missing export ${exp}`);
+            }
+            for (const elim of ["wasm_switch_to", "wasm_stack_drop"]) {
+              if (info.imports.some((i) => i.mod === "unkernel" && i.name === elim)) {
+                fail(`import unkernel.${elim} was not eliminated`);
+              }
+            }
+            if (!info.imports.some((i) => i.mod === "env" && i.name === "memory" && i.kind === 2)) {
+              fail("missing env.memory import");
+            }
+            const customNames = new Set(info.customSecs.map((c) => c.customName));
+            for (const reqSec of [
+              KW_STACK_SWITCH_CUSTOM_SECTION,
+              "unkernel.initrd",
+              "unkernel.cmdline",
+              "unkernel.datadisk",
+            ]) {
+              if (!customNames.has(reqSec)) fail(`missing custom section ${reqSec}`);
+            }
+            if (customNames.has("unkernel.kernel.smp.kwpatch")) {
+              fail("unexpected unkernel.kernel.smp.kwpatch section on natively SMP wrapped bundle");
+            }
+            const markerSec = info.customSecs.find((c) => c.customName === KW_STACK_SWITCH_CUSTOM_SECTION);
+            const nameLen = Buffer.byteLength(KW_STACK_SWITCH_CUSTOM_SECTION, "utf8");
+            const p = Buffer.from(bytes.subarray(markerSec.payloadStart + 1 + nameLen, markerSec.end));
+            if (p.length !== 16 || p.subarray(0, 4).toString("ascii") !== KW_STACK_SWITCH_MAGIC || p[4] !== KW_STACK_SWITCH_FORMAT_VERSION) {
+              fail("invalid kw.stack_switch marker payload");
+            }
+            const wantFlags = FLAG_HAS_STACK_DROP | FLAG_HAS_SECONDARY_ENTRY | FLAG_HAS_SYMMETRIC_SWITCH | FLAG_HAS_LIFO_RECYCLE_POOL;
+            if ((p[5] & wantFlags) !== wantFlags) {
+              fail(`unexpected kw.stack_switch flags 0x${p[5].toString(16)}, want bits 0x${wantFlags.toString(16)}`);
+            }
+            console.log(`ok: unkernel-headless-cont.wasm (${bytes.length} bytes, ${info.indirectTableEntries.length} indirect slots, flags=0x${p[5].toString(16)})`);
+          '
 
       - name: Kernel patch tests
         env:
@@ -395,9 +475,10 @@ jobs:
 
             cp vendor/build/bundle/unkernel.wasm \
                vendor/build/bundle/unkernel-headless.wasm \
+               vendor/build/bundle/unkernel-headless-cont.wasm \
                vendor/build/bundle/unkernel-micro.wasm \
                "$stage/dist/"
-            (cd "$stage/dist" && sha256sum unkernel.wasm unkernel-headless.wasm unkernel-micro.wasm > SHA256SUMS)
+            (cd "$stage/dist" && sha256sum unkernel.wasm unkernel-headless.wasm unkernel-headless-cont.wasm unkernel-micro.wasm > SHA256SUMS)
             cp LICENSE LICENSE-MIT THIRD-PARTY.md "$stage/"
 
             node -e '
@@ -406,7 +487,7 @@ jobs:
               const pkg = {
                 name,
                 version,
-                description: "Prebuilt Linux-on-WebAssembly kernel bundles (unkernel.wasm, unkernel-headless.wasm, unkernel-micro.wasm)",
+                description: "Prebuilt Linux-on-WebAssembly kernel bundles (unkernel.wasm, unkernel-headless.wasm, unkernel-headless-cont.wasm, unkernel-micro.wasm)",
                 license: "MIT AND GPL-2.0-only",
                 repository: {
                   type: "git",
@@ -416,6 +497,7 @@ jobs:
                 exports: {
                   "./unkernel.wasm": "./dist/unkernel.wasm",
                   "./unkernel-headless.wasm": "./dist/unkernel-headless.wasm",
+                  "./unkernel-headless-cont.wasm": "./dist/unkernel-headless-cont.wasm",
                   "./unkernel-micro.wasm": "./dist/unkernel-micro.wasm",
                   "./SHA256SUMS": "./dist/SHA256SUMS",
                   "./package.json": "./package.json",
@@ -438,7 +520,7 @@ jobs:
               echo "::error::$dest_file carries unexpected distro/GPU/Vulkan files"
               exit 1
             fi
-            for required in package/dist/unkernel.wasm package/dist/unkernel-headless.wasm package/dist/unkernel-micro.wasm package/dist/SHA256SUMS; do
+            for required in package/dist/unkernel.wasm package/dist/unkernel-headless.wasm package/dist/unkernel-headless-cont.wasm package/dist/unkernel-micro.wasm package/dist/SHA256SUMS; do
               if ! grep -qxF "$required" <<< "$tar_list"; then
                 echo "::error::$dest_file is missing $required"
                 exit 1
@@ -472,6 +554,7 @@ jobs:
 
           cp vendor/build/bundle/unkernel.wasm \
              vendor/build/bundle/unkernel-headless.wasm \
+             vendor/build/bundle/unkernel-headless-cont.wasm \
              vendor/build/bundle/unkernel-micro.wasm \
              vendor/build/distro/distros.json \
              THIRD-PARTY.md \
