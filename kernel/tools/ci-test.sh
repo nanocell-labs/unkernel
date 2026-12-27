@@ -182,6 +182,18 @@ check_kpatch() {
   pnpm test:kpatch
 }
 
+check_test_distro() {
+  local missing=0
+  for img in alpine.erofs debian.erofs; do
+    if [ ! -f "vendor/build/distro/${img}" ]; then
+      echo "missing distro image: vendor/build/distro/${img}" >&2
+      missing=1
+    fi
+  done
+  pnpm test:distro
+  return "$missing"
+}
+
 # Record distro build step outcomes if passed in by the workflow.
 if [ -n "${DISTRO_ALPINE_STATUS:-}" ]; then
   if [ "$DISTRO_ALPINE_STATUS" = "ok" ]; then
@@ -231,7 +243,7 @@ run_case "test-jit" pnpm test:jit
 run_case "test-tty" pnpm test:tty
 run_case "test-http" pnpm test:http
 run_case "test-9p" pnpm test:9p
-run_case "test-distro" pnpm test:distro
+run_case "test-distro" check_test_distro
 
 TOTAL=$((PASS_COUNT + FAIL_COUNT))
 
