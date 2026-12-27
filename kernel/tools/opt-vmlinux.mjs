@@ -74,19 +74,25 @@ export const TARGETED_PASSES = [
 	"--precompute",
 ];
 
+// Cap Binaryen's single-caller inlining (default -1 = unlimited!) so wasm-opt -O2/-O3
+// never re-inlines large noinline/__cold helpers or kw_run (7.5 KiB) back into
+// user_mode_loop (which previously bloated user_mode_loop to 54 KiB / 72 locals and
+// .La64.jit.emit.emitOp to 265 KiB, causing Cranelift register spills and I-Cache thrash).
+export const BOUNDED_INLINE_FLAGS = ["--one-caller-inline-max-function-size=150"];
+
 export const PRESETS = {
 	O1: { wasmOpt: ["-O1"], pgo: false, strip: false },
-	O2: { wasmOpt: ["-O2"], pgo: false, strip: false },
-	O3: { wasmOpt: ["-O3"], pgo: false, strip: false },
+	O2: { wasmOpt: ["-O2", ...BOUNDED_INLINE_FLAGS], pgo: false, strip: false },
+	O3: { wasmOpt: ["-O3", ...BOUNDED_INLINE_FLAGS], pgo: false, strip: false },
 	Os: { wasmOpt: ["-Os"], pgo: false, strip: false },
 	targeted: { wasmOpt: TARGETED_PASSES, pgo: false, strip: false },
 	"targeted-no-reorder": { wasmOpt: TARGETED_PASSES_NO_REORDER, pgo: false, strip: false },
 	pgo: { wasmOpt: null, pgo: true, strip: false },
-	"O2-pgo": { wasmOpt: ["-O2"], pgo: true, strip: false },
-	"O3-pgo": { wasmOpt: ["-O3"], pgo: true, strip: false },
+	"O2-pgo": { wasmOpt: ["-O2", ...BOUNDED_INLINE_FLAGS], pgo: true, strip: false },
+	"O3-pgo": { wasmOpt: ["-O3", ...BOUNDED_INLINE_FLAGS], pgo: true, strip: false },
 	"Os-pgo": { wasmOpt: ["-Os"], pgo: true, strip: false },
 	"targeted-pgo": { wasmOpt: TARGETED_PASSES_NO_REORDER, pgo: true, strip: false },
-	"strip-O3-pgo": { wasmOpt: ["-O3"], pgo: true, strip: true },
+	"strip-O3-pgo": { wasmOpt: ["-O3", ...BOUNDED_INLINE_FLAGS], pgo: true, strip: true },
 	"strip-Os-pgo": { wasmOpt: ["-Os"], pgo: true, strip: true },
 };
 

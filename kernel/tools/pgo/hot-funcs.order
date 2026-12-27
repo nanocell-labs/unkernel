@@ -8,6 +8,8 @@
 
 # === Profiled Hot Roots (live V8 --cpu-prof samples >= 2) (23 funcs) ===
 user_mode_loop
+kw_run
+do_syscall_slow
 .La64.tier.Blocks.validate
 .La64.decode.exec
 copy_process

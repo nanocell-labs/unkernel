@@ -88,3 +88,4 @@ arch-wasm/expand-zero-trap-vDSO-with-task-IDs-and-fa.patch
 wasm-add-kw_micro_defconfig.patch
 arch-wasm/expand-inline-fast-syscall-path-for-time-u.patch
 arch-wasm/lazy-per-process-CAP_HW_MMU-activation-on-.patch
+arch-wasm/outline-cold-and-slow-paths-from-user_mode.patch
