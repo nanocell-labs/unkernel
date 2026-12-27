@@ -407,6 +407,19 @@ jobs:
           VERSION: ${{ needs.guard.outputs.version }}
         run: |
           npm pkg set version="$VERSION"
+          if [ "$GITHUB_REPOSITORY" = "nanocell-labs/unkernel" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "js/node/distro-fetch.ts";
+              const src = fs.readFileSync(p, "utf8");
+              const next = src.replace(
+                "export const RELEASE_REPO = \"pithings/unkernel\";",
+                `export const RELEASE_REPO = "${process.env.GITHUB_REPOSITORY}";`,
+              );
+              if (next === src) throw new Error("failed to stamp RELEASE_REPO in " + p);
+              fs.writeFileSync(p, next);
+            '
+          fi
           pnpm build
           ls -l dist/*.wasm
           cmp dist/unkernel.wasm vendor/build/bundle/unkernel.wasm
