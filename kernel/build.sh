@@ -690,6 +690,24 @@ case "$what" in
 patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
 toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
+linux-src) prepare_kernel_tree ;;
+variant)
+	v="${2:-}"
+	case "$v" in
+	up | smp | headless | micro) build_kernel "$v" ;;
+	headless-smp)
+		build_kernel headless-smp
+		wrap_stack_switch "$kout_headless_smp/vmlinux32.wasm" "$kout_headless_smp/vmlinux32-cont.wasm"
+		;;
+	*) echo "usage: $0 variant <up|smp|headless|headless-smp|micro>" >&2; exit 2 ;;
+	esac
+	;;
+bundle-all)
+	bundle_base unkernel.wasm "$kout/vmlinux32.wasm"
+	bundle_base unkernel-headless.wasm "$kout_headless/vmlinux32.wasm"
+	bundle_base unkernel-headless-cont.wasm "$kout_headless_smp/vmlinux32-cont.wasm"
+	bundle_base unkernel-micro.wasm "$kout_micro/vmlinux32.wasm"
+	;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
 headless)

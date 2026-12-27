@@ -6,7 +6,14 @@
 # Every testcase runs even if earlier testcases fail: each individual failure
 # emits a GitHub Actions ::error:: annotation and is recorded, and the script
 # exits non-zero only at the very end after summarizing all testcase results.
+#
+# Set CI_TEST_JOBS (default: 2) to run independent testcases concurrently while
+# still printing clean, deterministic per-testcase logs and summary tables.
 set -uo pipefail
+
+CI_TEST_JOBS="${CI_TEST_JOBS:-2}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unkernel-ci-test.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 CASE_NAMES=()
 CASE_STATUSES=()
@@ -15,6 +22,11 @@ CASE_DETAILS=()
 FAILED_CASES=()
 PASS_COUNT=0
 FAIL_COUNT=0
+
+# Queued async testcase metadata (flushed in registration order).
+Q_NAMES=()
+Q_PIDS=()
+Q_IDX=0
 
 record_result() {
   local name="$1"
@@ -34,26 +46,58 @@ record_result() {
   fi
 }
 
-run_case() {
+wait_for_slot() {
+  while [ "$(jobs -rp | wc -l)" -ge "$CI_TEST_JOBS" ]; do
+    wait -n 2>/dev/null || true
+  done
+}
+
+# Launch a testcase in the background (bounded by CI_TEST_JOBS), capturing its
+# output, elapsed seconds, and exit status into $WORK_DIR/$idx.*.
+queue_case() {
   local name="$1"
   shift
-  local start_s="$SECONDS"
-  local rc=0
-  echo "::group::[TEST] ${name}"
+  local idx="$Q_IDX"
+  Q_IDX=$((Q_IDX + 1))
+  Q_NAMES+=("$name")
+
+  wait_for_slot
   (
-    set -euo pipefail
-    "$@"
-  ) || rc=$?
-  local elapsed=$((SECONDS - start_s))
-  if [ "$rc" -eq 0 ]; then
-    echo "PASS: ${name} (${elapsed}s)"
-    echo "::endgroup::"
-    record_result "$name" "PASS" "${elapsed}s" "ok"
-  else
-    echo "FAIL: ${name} (exit ${rc}, ${elapsed}s)"
-    echo "::endgroup::"
-    record_result "$name" "FAIL" "${elapsed}s" "exit ${rc}"
-  fi
+    local start_s="$SECONDS"
+    local rc=0
+    (
+      set -euo pipefail
+      "$@"
+    ) >"$WORK_DIR/${idx}.log" 2>&1 || rc=$?
+    local elapsed=$((SECONDS - start_s))
+    printf '%s\n%s\n' "$rc" "$elapsed" >"$WORK_DIR/${idx}.meta"
+  ) &
+  Q_PIDS+=("$!")
+}
+
+# Wait for all queued testcases and replay logs/results in registration order.
+flush_cases() {
+  local i pid name rc elapsed
+  for i in "${!Q_PIDS[@]}"; do
+    pid="${Q_PIDS[$i]}"
+    name="${Q_NAMES[$i]}"
+    wait "$pid" || true
+    rc="$(sed -n '1p' "$WORK_DIR/${i}.meta" 2>/dev/null || echo 1)"
+    elapsed="$(sed -n '2p' "$WORK_DIR/${i}.meta" 2>/dev/null || echo 0)"
+    echo "::group::[TEST] ${name}"
+    cat "$WORK_DIR/${i}.log" 2>/dev/null || true
+    if [ "$rc" -eq 0 ]; then
+      echo "PASS: ${name} (${elapsed}s)"
+      echo "::endgroup::"
+      record_result "$name" "PASS" "${elapsed}s" "ok"
+    else
+      echo "FAIL: ${name} (exit ${rc}, ${elapsed}s)"
+      echo "::endgroup::"
+      record_result "$name" "FAIL" "${elapsed}s" "exit ${rc}"
+    fi
+  done
+  Q_NAMES=()
+  Q_PIDS=()
 }
 
 check_verify_headless_smp_patch() {
@@ -161,7 +205,7 @@ check_verify_distros_json() {
 }
 
 check_kwtest() {
-  local log="$1"
+  local log="$WORK_DIR/$1"
   shift
   node js/cli.ts "$@" --initrd base-test \
     --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee "$log"
@@ -169,7 +213,7 @@ check_kwtest() {
 }
 
 check_abitest() {
-  local log="$1"
+  local log="$WORK_DIR/$1"
   shift
   node js/cli.ts "$@" --initrd base-test \
     --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee "$log"
@@ -219,31 +263,35 @@ if [ -n "${DISTRO_DEBIAN_APT_CACHE:-}" ]; then
   fi
 fi
 
-# Bundle & distro structural verification.
-run_case "verify-headless-smp-patch" check_verify_headless_smp_patch
-run_case "verify-headless-cont" check_verify_headless_cont
-run_case "verify-distros-json" check_verify_distros_json
+echo "Running testcases with CI_TEST_JOBS=${CI_TEST_JOBS}..."
 
-# Kernel smoke tests (PID 1 is the test binary in base-test.cpio).
-run_case "kwtest-jit" check_kwtest kwtest-jit.log --timeout 600 --kernel vendor/build/bundle/unkernel.wasm
-run_case "kwtest-nojit" check_kwtest kwtest-nojit.log --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm
-run_case "kwtest-smp2" check_kwtest kwtest-smp2.log --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm
+# Bundle & distro structural verification.
+queue_case "verify-headless-smp-patch" check_verify_headless_smp_patch
+queue_case "verify-headless-cont" check_verify_headless_cont
+queue_case "verify-distros-json" check_verify_distros_json
+
+# Heavy tests queued early so they overlap with fast suites.
+queue_case "test-kpatch" check_kpatch
+queue_case "test-distro" check_test_distro
+queue_case "kwtest-jit" check_kwtest kwtest-jit.log --timeout 600 --kernel vendor/build/bundle/unkernel.wasm
+queue_case "kwtest-nojit" check_kwtest kwtest-nojit.log --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm
+queue_case "kwtest-smp2" check_kwtest kwtest-smp2.log --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm
 
 # ABI tests across UP, SMP, headless, micro, and headless-smp.
-run_case "abitest-up" check_abitest abitest-up.log --timeout 300 --smp 1 --kernel vendor/build/bundle/unkernel.wasm
-run_case "abitest-smp2" check_abitest abitest-smp2.log --timeout 300 --smp 2 --kernel vendor/build/bundle/unkernel.wasm
-run_case "abitest-headless" check_abitest abitest-headless.log --timeout 300 --kernel vendor/build/bundle/unkernel-headless.wasm
-run_case "abitest-micro" check_abitest abitest-micro.log --timeout 300 --kernel vendor/build/bundle/unkernel-micro.wasm
-run_case "abitest-headless-smp2" check_abitest abitest-headless-smp2.log --timeout 300 --smp 2 --kernel vendor/build/kernel-headless-smp/vmlinux32.wasm
+queue_case "abitest-up" check_abitest abitest-up.log --timeout 300 --smp 1 --kernel vendor/build/bundle/unkernel.wasm
+queue_case "abitest-smp2" check_abitest abitest-smp2.log --timeout 300 --smp 2 --kernel vendor/build/bundle/unkernel.wasm
+queue_case "abitest-headless" check_abitest abitest-headless.log --timeout 300 --kernel vendor/build/bundle/unkernel-headless.wasm
+queue_case "abitest-micro" check_abitest abitest-micro.log --timeout 300 --kernel vendor/build/bundle/unkernel-micro.wasm
+queue_case "abitest-headless-smp2" check_abitest abitest-headless-smp2.log --timeout 300 --smp 2 --kernel vendor/build/kernel-headless-smp/vmlinux32.wasm
 
-# Host / SDK / patch / distro test suites.
-run_case "typecheck" pnpm typecheck
-run_case "test-kpatch" check_kpatch
-run_case "test-jit" pnpm test:jit
-run_case "test-tty" pnpm test:tty
-run_case "test-http" pnpm test:http
-run_case "test-9p" pnpm test:9p
-run_case "test-distro" check_test_distro
+# Host / SDK suites.
+queue_case "typecheck" pnpm typecheck
+queue_case "test-jit" pnpm test:jit
+queue_case "test-tty" pnpm test:tty
+queue_case "test-http" pnpm test:http
+queue_case "test-9p" pnpm test:9p
+
+flush_cases
 
 TOTAL=$((PASS_COUNT + FAIL_COUNT))
 

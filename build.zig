@@ -77,10 +77,17 @@ pub fn build(b: *std.Build) void {
     const kw_h_native = kwHeader(b, kw_dep, native, optimize);
     const lib_wasm_mod = kwemuModule(b, kw_dep, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
-    b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a
+    const install_lib_wasm = b.addInstallArtifact(lib_wasm, .{});
+    const install_kw_hdr = b.addInstallHeaderFile(kwPath(b, kw_dep, "include/kw_emu.h"), "kw_emu.h");
+    b.getInstallStep().dependOn(&install_lib_wasm.step); // zig-out/lib/libkwemu.a
     const obj_wasm = b.addObject(.{ .name = "kwemu", .root_module = lib_wasm_mod });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
-    b.getInstallStep().dependOn(&b.addInstallHeaderFile(kwPath(b, kw_dep, "include/kw_emu.h"), "kw_emu.h").step);
+    b.getInstallStep().dependOn(&install_kw_hdr.step);
+    // Fast target for kernel builds and CI: only build libkwemu.a + kw_emu.h
+    // without compiling native libraries, test harnesses, or A64 C guests.
+    const kwemu_lib_step = b.step("kwemu-lib", "Build only wasm64 libkwemu.a and kw_emu.h");
+    kwemu_lib_step.dependOn(&install_lib_wasm.step);
+    kwemu_lib_step.dependOn(&install_kw_hdr.step);
     const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, kw_dep, native, optimize, kw_h_native, kw_opts_mod) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 

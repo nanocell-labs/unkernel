@@ -7,6 +7,7 @@
 # LLVM_WRAPPER_VERBOSE is set.
 import sys
 import os
+import shutil
 from pathlib import Path
 
 MAX_MEMORY_WASM32 = 1 << 32
@@ -248,6 +249,11 @@ def main():
 
     if os.environ.get("LLVM_WRAPPER_VERBOSE"):
         print(f"{tool} -> {real_tool}:", args, file=sys.stderr)
+
+    if tool == "clang" and os.environ.get("KW_CCACHE") == "1":
+        ccache = shutil.which("ccache")
+        if ccache:
+            os.execv(ccache, [ccache, str(real_tool)] + args)
 
     os.execv(str(real_tool), [str(real_tool)] + args)
 
