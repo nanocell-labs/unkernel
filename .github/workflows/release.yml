@@ -275,6 +275,14 @@ jobs:
           kernel/build.sh datadisk
           kernel/build.sh base
 
+      # Optional Wave-18 Whole-ELF AOT pack for guest BusyBox (busybox.aot).
+      # Guarded with --optional because kwemu/build.zig.zon does not vendor
+      # tools/elf-aot/ inside the Zig dependency cache; runs automatically when
+      # KWEMU_ELF_AOT_DIR / KWEMU_ELF_AOT_PACK or a sibling ../kwemu checkout is present.
+      - name: Build optional busybox.aot (when kwemu/tools/elf-aot is available)
+        run: |
+          kernel/build.sh busybox-aot --optional
+
       - name: Build headless, headless-cont (Wasm 3.0 stack-switching SMP), and micro kernels and bundles
         env:
           KW_SMP: "1" # unkernel-headless.wasm must carry the headless SMP patch

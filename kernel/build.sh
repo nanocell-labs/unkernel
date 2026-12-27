@@ -11,7 +11,7 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|busybox-aot|distro|stats|patches|all]  (default: all)
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -539,7 +539,7 @@ lower_kernel() {
 		# Fallback to plain wasm-opt when KW_WASM_OPT_PRESET=none, opt-vmlinux.mjs
 		# is absent, or node is unavailable. -g keeps the name section; pass
 		# --enable-threads ONLY on SMP so UP never emits +atomics in target_features.
-		local opt_flags=(-g --memory64-lowering --table64-lowering -O2)
+		local opt_flags=(-g --memory64-lowering --table64-lowering -O2 --one-caller-inline-max-function-size=150)
 		if [ "$variant" = smp ] || [ "$variant" = headless-smp ]; then
 			opt_flags+=(--enable-threads)
 		fi
@@ -716,6 +716,10 @@ lower)
 	;;
 datadisk) build_datadisk; refresh_bundle ;;
 base) "$root/guest/build.sh" base; bundle_base; refresh_index ;;
+busybox-aot)
+	shift
+	node "$root/kernel/tools/build-busybox-aot.mjs" "$@"
+	;;
 distro) shift; "$root/guest/build.sh" distro "$@" ;;   # <name>.{erofs,ext4,id}, distros.json
 stats)
 	KWEMU_STATS=1
@@ -734,5 +738,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|headless|headless-cont|micro|lower|datadisk|base|busybox-aot|distro|stats|patches|all]" >&2; exit 2 ;;
 esac
