@@ -7,7 +7,7 @@
 #   - data disk template + base initramfs
 #   - single-file kernel bundles:
 #       * unkernel.wasm               (full UP kernel + embedded SMP patch)
-#       * unkernel-headless.wasm      (lean headless container/server kernel, UP)
+#       * unkernel-headless.wasm      (lean headless container/server kernel, UP + embedded SMP patch)
 #       * unkernel-headless-cont.wasm (lean headless SMP kernel wrapped with Wasm 3.0 stack switching)
 #       * unkernel-micro.wasm         (ultra-lean micro-sandbox kernel, UP)
 #   - distro images (alpine.erofs, debian.erofs) and distros.json
@@ -277,12 +277,22 @@ jobs:
 
       - name: Build headless, headless-cont (Wasm 3.0 stack-switching SMP), and micro kernels and bundles
         env:
+          KW_SMP: "1" # unkernel-headless.wasm must carry the headless SMP patch
           KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
           KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
         run: |
           kernel/build.sh headless
           kernel/build.sh headless-cont
           kernel/build.sh micro
+          # Verify unkernel-headless.wasm carries the embedded SMP kwpatch custom section
+          node -e '
+            const fs = require("node:fs");
+            const b = fs.readFileSync("vendor/build/bundle/unkernel-headless.wasm");
+            if (!b.includes(Buffer.from("unkernel.kernel.smp.kwpatch"))) {
+              console.error("::error::unkernel-headless.wasm is missing unkernel.kernel.smp.kwpatch");
+              process.exit(1);
+            }
+          '
           ls -lh vendor/build/bundle/unkernel.wasm \
                  vendor/build/bundle/unkernel-headless.wasm \
                  vendor/build/bundle/unkernel-headless-cont.wasm \

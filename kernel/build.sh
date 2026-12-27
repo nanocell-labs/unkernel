@@ -490,9 +490,10 @@ lower_kernel() {
 	if [ -z "$preset" ]; then
 		if [ "$variant" = micro ]; then
 			preset=strip-Os-pgo
-		elif [ "$variant" = headless ]; then
-			preset=strip-O3-pgo
 		else
+			# Keep the "name" section on up, smp, headless, and headless-smp so
+			# kwdiff --remap produces compact UP->SMP patches for both unkernel.wasm
+			# and unkernel-headless.wasm (and stack dumps remain symbolicated).
 			preset=O3-pgo
 		fi
 	fi
@@ -565,16 +566,18 @@ wrap_stack_switch() {
 # caches the patch to it (reused while both kernels are the same). Unless
 # KW_SMP=1 a kernel that does not match the UP one (another build of the
 # tree) is left out with a warning (--smp-optional).
+# $1: optional SMP kernel output dir (default $kout_smp).
 smp_bundle_args() {
+	local smp_dir="${1:-$kout_smp}"
 	[ "${KW_SMP:-}" != 0 ] || return 0
-	if [ -f "$kout_smp/vmlinux32.wasm" ]; then
-		printf '%s\n' --smp "$kout_smp/vmlinux32.wasm" --smp-patch "$kout_smp/up.kwpatch"
+	if [ -f "$smp_dir/vmlinux32.wasm" ]; then
+		printf '%s\n' --smp "$smp_dir/vmlinux32.wasm" --smp-patch "$smp_dir/up.kwpatch"
 		[ "${KW_SMP:-}" = 1 ] || echo --smp-optional
 	elif [ "${KW_SMP:-}" = 1 ]; then
-		echo "bundle: no SMP kernel $kout_smp/vmlinux32.wasm (run '$0 smp'; KW_SMP=1)" >&2
+		echo "bundle: no SMP kernel $smp_dir/vmlinux32.wasm (KW_SMP=1)" >&2
 		return 1
 	else
-		echo "bundle: no SMP kernel ($kout_smp; '$0 smp' builds it), so no SMP patch" >&2
+		echo "bundle: no SMP kernel ($smp_dir), so no SMP patch" >&2
 	fi
 }
 
@@ -583,9 +586,9 @@ smp_bundle_args() {
 # MiB more raw bundle; drop --no-gzip to gzip it), its command line, the
 # data disk template and the patch to the SMP kernel bundled in custom
 # sections; the runtime boots it when given no initrd of its own.
-# $1: the bundle's file name (default unkernel.wasm; another name, the
-# $1: the bundle's file name (default unkernel.wasm; another name, such as the
-# stats/headless/micro bundle, gets no SMP patch and no web/kernel/ copy).
+# $1: the bundle's file name (default unkernel.wasm; unkernel.wasm and
+# unkernel-headless.wasm embed their respective UP->SMP patches; other names
+# such as stats/micro/headless-cont get no SMP patch and no web/kernel/ copy).
 # $2: optional kernel vmlinux32.wasm path (default $kout/vmlinux32.wasm).
 bundle_base() {
 	local name="${1:-unkernel.wasm}" kwasm="${2:-$kout/vmlinux32.wasm}" out="$build/bundle" cpio="$base_out/base.cpio" web=1
@@ -602,7 +605,10 @@ bundle_base() {
 		echo "warning: no $tpl ('$0 datadisk' needs mke2fs); the bundle has no data disk template" >&2
 	fi
 	if [ "$name" = unkernel.wasm ]; then
-		args="$(smp_bundle_args)" || return 1
+		args="$(smp_bundle_args "$kout_smp")" || return 1
+		[ -z "$args" ] || mapfile -t smp <<< "$args"
+	elif [ "$name" = unkernel-headless.wasm ]; then
+		args="$(smp_bundle_args "$kout_headless_smp")" || return 1
 		[ -z "$args" ] || mapfile -t smp <<< "$args"
 	fi
 	node "$root/kernel/tools/bundle.mjs" "$kwasm" "$cpio" -o "$out/$name" \
@@ -688,6 +694,7 @@ kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
 headless)
 	build_kernel headless
+	[ "${KW_SMP:-}" = 0 ] || build_kernel headless-smp
 	[ -f "$base_out/base.cpio" ] && bundle_base unkernel-headless.wasm "$kout_headless/vmlinux32.wasm" || true
 	;;
 headless-cont)
