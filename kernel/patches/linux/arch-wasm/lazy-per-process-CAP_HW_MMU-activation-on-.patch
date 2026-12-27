@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 27 Dec 2026 16:18:41 +0800
+Subject: [PATCH] arch/wasm: lazy per-process CAP_HW_MMU activation on
+ coarse-granularity hosts
+
+On coarse-granularity CAP_HW_MMU hosts (kw_hw_mmu_gran > PAGE_SIZE, e.g.
+macOS 16 KiB Apple Silicon / Windows 64 KiB), short-lived interpreted
+processes such as fork+exec /bin/true previously triggered eager
+MMU_OP_MAP prefill, MMU_OP_PROTECT (mprotect / fork COW write-protect),
+MMU_OP_SWITCH_ASID, and MMU_OP_EVICT_ASID host syscalls even though
+kwemu never entered JIT for them.
+
+Track per-mm kw_hw_mmu_used and kw_hw_mmu_slices in mm_context_t (zeroed
+in init_new_context()) plus per-CPU kw_hw_mmu_active_pgd (0 when memory 1
+is empty/swapper_pg_dir), leaving 4 KiB hosts (kw_hw_mmu_gran <= PAGE_SIZE)
+100% unchanged:
+
+- While !mm->context.kw_hw_mmu_used on coarse hosts, skip kernel
+  kw_hw_mmu_prefill_range/ptes(), kw_mprotect_coalesce_flush(),
+  kw_hw_mmu_protect_ro_span(), and kw_mm_release() MMU_OP_EVICT_ASID.
+- In switch_mm(), run kw_set_pgd() first so any kwemu-mapped memory-1
+  granules from the previous mm are flushed; when switching from an
+  active ASID to an inactive mm, switch once to the empty swapper_pg_dir
+  and clear kw_hw_mmu_active_pgd = 0 so Process B can never observe
+  Process A's memory-1 mappings; consecutive switches between inactive
+  processes issue zero host MMU calls.
+- Lazily activate mm->context.kw_hw_mmu_used = 1 in user_mode_loop()
+  once a process consumes 2 full KW_EV_BUDGET slices (~400k guest
+  instructions), flushing kwemu's local TLB/hw_perm before switching
+  into the process's dedicated ASID so long-lived/JIT-hot processes
+  retain full hardware MMU prefill, coalescing, and multi-ASID support.
+- Expose hw_mmu_activations and asid_switches_skipped in /proc/kwfault.
+---
+ arch/wasm/include/asm/kwcpu.h       |   3 +
+ arch/wasm/include/asm/mmu.h         |   9 ++
+ arch/wasm/include/asm/mmu_context.h |   2 +
+ arch/wasm/kernel/traps.c            |   4 +
+ arch/wasm/mm/tlb.c                  | 203 ++++++++++++++++++++++++----
+ 5 files changed, 194 insertions(+), 27 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -35,6 +35,7 @@ void kw_hw_mmu_prefill_range(struct mm_struct *mm, unsigned long base,
+ 			     bool writable);
+ void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
+ 			    unsigned int nr_pages, bool writable);
++void kw_hw_mmu_on_budget_slice(struct mm_struct *mm);
+ void kw_sync_fault_around_bytes(unsigned long bytes);
+ 
+ enum kw_fault_stat_kind {
+@@ -51,6 +52,8 @@ enum kw_fault_stat_kind {
+ 	KW_FSTAT_FORK_WP_PAGES,
+ 	KW_FSTAT_FORK_WP_BATCHES,
+ 	KW_FSTAT_FORK_WP_HW_PROTECT,
++	KW_FSTAT_HW_MMU_ACTIVATIONS,
++	KW_FSTAT_ASID_SWITCHES_SKIPPED,
+ 	KW_FSTAT_NR,
+ };
+ void kw_fault_stat_add(enum kw_fault_stat_kind kind, unsigned long delta);
+diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
+--- a/arch/wasm/include/asm/mmu.h
++++ b/arch/wasm/include/asm/mmu.h
+@@ -23,6 +23,15 @@ typedef struct {
+ 	u64 oracle_brk_start;
+ 	u64 oracle_brk_end;
+ 	u32 oracle_total_vm;
++
++	/*
++	 * Lazy per-process CAP_HW_MMU activation on coarse hosts
++	 * (kw_hw_mmu_gran > PAGE_SIZE, e.g. macOS 16 KiB / Windows 64 KiB):
++	 * stays 0 for short-lived interpreted processes until they cross the
++	 * budget-slice activation threshold, avoiding host MMU syscalls.
++	 */
++	u8  kw_hw_mmu_used;
++	u8  kw_hw_mmu_slices;
+ } mm_context_t;
+ 
+ #endif /* _ASM_WASM_MMU_H */
+diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
+--- a/arch/wasm/include/asm/mmu_context.h
++++ b/arch/wasm/include/asm/mmu_context.h
+@@ -42,6 +42,8 @@ static inline int init_new_context(struct task_struct *tsk,
+ 	mm->context.oracle_brk_start = 0;
+ 	mm->context.oracle_brk_end = 0;
+ 	mm->context.oracle_total_vm = 0;
++	mm->context.kw_hw_mmu_used = 0;
++	mm->context.kw_hw_mmu_slices = 0;
+ 	return 0;
+ }
+ 
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -908,6 +908,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 				slice->entry_cost = max(KW_ENTRY_COST, slice->refill / 200);
+ 			}
+ 			cpu = wasm_kw_cpu;
++			if (ev == KW_EV_BUDGET &&
++			    unlikely(kw_hw_mmu_gran > PAGE_SIZE) &&
++			    current->mm)
++				kw_hw_mmu_on_budget_slice(current->mm);
+ 			slice->syscalls = 0;
+ 			cpu->budget = slice->refill;
+ 			/*
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -72,6 +72,35 @@ static int kw_fault_around_param_bytes = -1;	/* -1 = auto, 0 = off */
+ int kw_va_low = 1;
+ static void *kw_hw_perms[NR_CPUS] __ro_after_init;
+ static DEFINE_PER_CPU(bool, kw_hw_mmu_kernel_mapped);
++/*
++ * Physical PGD currently active in host memory-1 / asid_cache on this CPU
++ * (0 when memory 1 is empty / pointing at swapper_pg_dir). Used on coarse
++ * hosts (kw_hw_mmu_gran > PAGE_SIZE) to keep short-lived processes at zero
++ * host MMU calls while guaranteeing strict cross-process memory-1 isolation.
++ */
++#define KW_HW_MMU_ACTIVATE_SLICES	2U
++static DEFINE_PER_CPU(u64, kw_hw_mmu_active_pgd);
++
++static __always_inline bool kw_hw_mmu_lazy_coarse(void)
++{
++	return kw_hw_mmu_gran > PAGE_SIZE;
++}
++
++static __always_inline bool kw_mm_hw_mmu_active(const struct mm_struct *mm)
++{
++	if (!kw_hw_mmu_lazy_coarse())
++		return true;
++	return mm && mm != &init_mm && READ_ONCE(mm->context.kw_hw_mmu_used);
++}
++
++static __always_inline bool kw_hw_mmu_cpu_ready(const struct mm_struct *mm)
++{
++	if (!kw_hw_mmu_lazy_coarse())
++		return true;
++	if (!mm || mm == &init_mm || !READ_ONCE(mm->context.kw_hw_mmu_used))
++		return false;
++	return this_cpu_read(kw_hw_mmu_active_pgd) == (u64)__pa(mm->pgd);
++}
+ 
+ struct kw_fault_stats {
+ 	unsigned long v[KW_FSTAT_NR];
+@@ -120,7 +149,8 @@ void kw_hw_mmu_prefill_range(struct mm_struct *mm, unsigned long base,
+ 	u64 len, host_base;
+ 	u32 prot;
+ 
+-	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm)
++	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm ||
++	    !kw_hw_mmu_cpu_ready(mm))
+ 		return;
+ 	len = (u64)nr_pages << PAGE_SHIFT;
+ 	if (base >= KW_HW_VA_LIMIT || len > KW_HW_VA_LIMIT - base)
+@@ -154,7 +184,8 @@ void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
+ 	pmd_t *pmd;
+ 	pte_t *ptep;
+ 
+-	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm)
++	if (likely(!gran) || !nr_pages || mm != kw_loaded_mm ||
++	    !kw_hw_mmu_cpu_ready(mm))
+ 		return;
+ 	step = gran >> PAGE_SHIFT;
+ 	if (nr_pages < step || !IS_ALIGNED(base, gran))
+@@ -228,7 +259,8 @@ static int kw_fault_proc_show(struct seq_file *m, void *v)
+ 		   "zero_batch %lu wp_batch %lu file_post_fa %lu file_post_pages %lu "
+ 		   "hw_prefill_maps %lu hw_prefill_pages %lu "
+ 		   "mprotect_coalesced %lu asid_switches %lu "
+-		   "fork_wp_pages %lu fork_wp_batches %lu fork_wp_hw_protect %lu\n",
++		   "fork_wp_pages %lu fork_wp_batches %lu fork_wp_hw_protect %lu "
++		   "hw_mmu_activations %lu asid_switches_skipped %lu\n",
+ 		   kw_hw_mmu_gran, kw_fault_around_win_pages,
+ 		   tot[KW_FSTAT_ANON_BATCH], tot[KW_FSTAT_ANON_PAGES],
+ 		   tot[KW_FSTAT_ZERO_BATCH], tot[KW_FSTAT_WP_BATCH],
+@@ -236,7 +268,9 @@ static int kw_fault_proc_show(struct seq_file *m, void *v)
+ 		   tot[KW_FSTAT_HW_PREFILL_MAPS], tot[KW_FSTAT_HW_PREFILL_PAGES],
+ 		   tot[KW_FSTAT_MPROTECT_COALESCED], tot[KW_FSTAT_ASID_SWITCHES],
+ 		   tot[KW_FSTAT_FORK_WP_PAGES], tot[KW_FSTAT_FORK_WP_BATCHES],
+-		   tot[KW_FSTAT_FORK_WP_HW_PROTECT]);
++		   tot[KW_FSTAT_FORK_WP_HW_PROTECT],
++		   tot[KW_FSTAT_HW_MMU_ACTIVATIONS],
++		   tot[KW_FSTAT_ASID_SWITCHES_SKIPPED]);
+ 	return 0;
+ }
+ 
+@@ -244,6 +278,12 @@ static int kw_fault_proc_show(struct seq_file *m, void *v)
+ static int kw_hw_mmu_asid_restored(struct notifier_block *nb,
+ 				   unsigned long action, void *data)
+ {
++	int c;
++
++	for_each_possible_cpu(c) {
++		per_cpu(kw_hw_mmu_active_pgd, c) = 0;
++		per_cpu(kw_hw_mmu_kernel_mapped, c) = false;
++	}
+ 	if (kw_hw_mmu_gran) {
+ 		bool ok = kw_host_ext_has_cap(KWACCEL_CAP_ASID_MMU) ||
+ 			  (kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
+@@ -283,8 +323,8 @@ void kw_mprotect_coalesce_flush(struct mm_struct *mm, unsigned long start,
+ 	u32 mmu_prot;
+ 	int rc;
+ 
+-	if (likely(!gran) || mm != kw_loaded_mm || start >= KW_HW_VA_LIMIT ||
+-	    end <= start)
++	if (likely(!gran) || mm != kw_loaded_mm || !kw_hw_mmu_cpu_ready(mm) ||
++	    start >= KW_HW_VA_LIMIT || end <= start)
+ 		return;
+ 
+ 	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
+@@ -368,12 +408,14 @@ static void kw_hw_mmu_unmap_unowned_range(unsigned long start,
+  * kw_flush_tlb_range() plus kw_hw_mmu_unmap_unowned_partial() afterwards so
+  * we never unmap a kwemu-owned granule behind kwemu's back.
+  */
+-static void kw_hw_mmu_protect_ro_span(unsigned long start, unsigned long end)
++static void kw_hw_mmu_protect_ro_span(struct mm_struct *mm,
++				      unsigned long start, unsigned long end)
+ {
+ 	unsigned int gran = kw_hw_mmu_gran;
+ 	u64 eff_end, lo, hi;
+ 
+-	if (likely(!gran) || start >= KW_HW_VA_LIMIT || end <= start)
++	if (likely(!gran) || !kw_hw_mmu_cpu_ready(mm) ||
++	    start >= KW_HW_VA_LIMIT || end <= start)
+ 		return;
+ 	eff_end = min_t(u64, end, KW_HW_VA_LIMIT);
+ 	lo = ALIGN((u64)start, gran);
+@@ -418,6 +460,54 @@ static inline void kw_hw_mmu_reset_if_kernel_mapped(void)
+ 	}
+ }
+ 
++/*
++ * Activate CAP_HW_MMU for @mm lazily on coarse hosts (kw_hw_mmu_gran >
++ * PAGE_SIZE) once it burns KW_HW_MMU_ACTIVATE_SLICES full instruction-budget
++ * slices. Called from user_mode_loop() on KW_EV_BUDGET with IRQs disabled.
++ */
++void kw_hw_mmu_on_budget_slice(struct mm_struct *mm)
++{
++	u64 pgd_pa, old_pgd;
++
++	if (likely(!kw_hw_mmu_lazy_coarse()) || !mm || mm == &init_mm ||
++	    mm != kw_loaded_mm)
++		return;
++	if (likely(kw_hw_mmu_cpu_ready(mm)))
++		return;
++
++	if (!READ_ONCE(mm->context.kw_hw_mmu_used)) {
++		u8 slices = READ_ONCE(mm->context.kw_hw_mmu_slices);
++
++		if (slices + 1 < KW_HW_MMU_ACTIVATE_SLICES) {
++			WRITE_ONCE(mm->context.kw_hw_mmu_slices, slices + 1);
++			return;
++		}
++		WRITE_ONCE(mm->context.kw_hw_mmu_used, 1);
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_HW_MMU_ACTIVATIONS]);
++	}
++
++	pgd_pa = (u64)__pa(mm->pgd);
++	old_pgd = this_cpu_read(kw_hw_mmu_active_pgd);
++	if (old_pgd == pgd_pa)
++		return;
++
++	/*
++	 * Flush kwemu's local TLB and hw_perm[] (calling MMU_OP_RESET if kwemu
++	 * mapped any granule prior to activation) so switching into this mm's
++	 * dedicated ASID never leaves stale hw_perm[] entries over PROT_NONE
++	 * slots or pollutes swapper_pg_dir's empty ASID slot.
++	 */
++	kw_flush_tlb_all(wasm_kw_cpu);
++	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++		kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID, pgd_pa,
++				old_pgd ? old_pgd : (u64)__pa(swapper_pg_dir),
++				0);
++		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
++	}
++	this_cpu_write(kw_hw_mmu_active_pgd, pgd_pa);
++}
++
+ static int __init kw_va_low_param(char *arg)
+ {
+ 	int v;
+@@ -670,6 +760,8 @@ void kw_cpu_start(void)
+ 	cpu->irq_pending = kw_irq_word_of(self);
+ 	kw_set_pgd(cpu, __pa(swapper_pg_dir));
+ 	kw_loaded_mm = &init_mm;
++	this_cpu_write(kw_hw_mmu_active_pgd, 0);
++	this_cpu_write(kw_hw_mmu_kernel_mapped, false);
+ 	if (kw_hw_mmu_gran && kw_hw_perms[self])
+ 		kw_set_hw_mmu(cpu, kw_hw_perms[self], KW_HW_VA_LIMIT);
+ }
+@@ -739,6 +831,63 @@ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+ }
+ #endif
+ 
++static inline void kw_hw_mmu_switch_mm(struct mm_struct *old_mm,
++				       struct mm_struct *next)
++{
++	if (!kw_hw_mmu_lazy_coarse()) {
++		/* 4 KiB hosts: preserve exact eager multi-ASID path. */
++		if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++			kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++					__pa(next->pgd), __pa(old_mm->pgd), 0);
++			this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++			this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
++		}
++		kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++		kw_hw_mmu_reset_if_kernel_mapped();
++		return;
++	}
++
++	/*
++	 * Coarse hosts (16 KiB macOS / 64 KiB Windows): run kw_set_pgd() first
++	 * so any kwemu-mapped memory-1 granules from old_mm are flushed before
++	 * deciding whether a host ASID transition is needed.
++	 */
++	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	if (kw_mm_hw_mmu_active(next)) {
++		u64 next_pgd = (u64)__pa(next->pgd);
++		u64 old_pgd = this_cpu_read(kw_hw_mmu_active_pgd);
++
++		if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++			kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID, next_pgd,
++					old_pgd ? old_pgd : (u64)__pa(swapper_pg_dir),
++					0);
++			this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++			this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
++		} else {
++			kw_hw_mmu_reset_if_kernel_mapped();
++		}
++		this_cpu_write(kw_hw_mmu_active_pgd, next_pgd);
++	} else {
++		u64 old_pgd = this_cpu_read(kw_hw_mmu_active_pgd);
++
++		if (unlikely(old_pgd)) {
++			this_cpu_write(kw_hw_mmu_active_pgd, 0);
++			if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
++				kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
++						(u64)__pa(swapper_pg_dir),
++						old_pgd, 0);
++				this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++			} else {
++				kw_hw_mmu_reset_if_kernel_mapped();
++			}
++		} else {
++			kw_hw_mmu_reset_if_kernel_mapped();
++			if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)))
++				this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES_SKIPPED]);
++		}
++	}
++}
++
+ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	       struct task_struct *task)
+ {
+@@ -775,14 +924,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
+ 	this_cpu_write(kw_tlb_stale, 0);
+-	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
+-		kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
+-				__pa(next->pgd), __pa(kw_loaded_mm->pgd), 0);
+-		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
+-		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
+-	}
+-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+-	kw_hw_mmu_reset_if_kernel_mapped();
++	kw_hw_mmu_switch_mm(kw_loaded_mm, next);
+ 	kw_uaccess_invalidate_local();
+ 	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
+ #else
+@@ -799,14 +941,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	}
+ 	kw_tlb_lazy = 0;
+ 	kw_tlb_stale = 0;
+-	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok))) {
+-		kw_host_jit_mmu(KW_MMU_OP_SWITCH_ASID,
+-				__pa(next->pgd), __pa(kw_loaded_mm->pgd), 0);
+-		this_cpu_write(kw_hw_mmu_kernel_mapped, false);
+-		this_cpu_inc(kw_fault_stats.v[KW_FSTAT_ASID_SWITCHES]);
+-	}
+-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+-	kw_hw_mmu_reset_if_kernel_mapped();
++	kw_hw_mmu_switch_mm(kw_loaded_mm, next);
+ 	kw_uaccess_invalidate_local();
+ #endif
+ 	kw_loaded_mm = next;
+@@ -837,7 +972,8 @@ static void kw_flush_local(void *info)
+ 	}
+ 	if (f->end) {
+ 		if (f->wp_protect)
+-			kw_hw_mmu_protect_ro_span(f->start, f->end);
++			kw_hw_mmu_protect_ro_span(f->mm ?: kw_loaded_mm,
++						  f->start, f->end);
+ 		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
+ 		if (f->wp_protect)
+ 			kw_hw_mmu_unmap_unowned_partial(f->start, f->end);
+@@ -1105,7 +1241,7 @@ static void kw_fork_wp_flush_span(struct mm_struct *mm,
+ 	}
+ #else
+ 	if (mm == kw_loaded_mm) {
+-		kw_hw_mmu_protect_ro_span(start, end);
++		kw_hw_mmu_protect_ro_span(mm, start, end);
+ 		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+ 		kw_hw_mmu_unmap_unowned_partial(start, end);
+ 		kw_uaccess_invalidate_range(start, end);
+@@ -1170,9 +1306,12 @@ void kw_fork_wp_end(struct kw_fork_wp_batch *b)
+ 
+ void kw_mm_release(struct mm_struct *mm)
+ {
++	bool hw_used = kw_mm_hw_mmu_active(mm);
++
+ 	kw_elf_notify_mm_exit(mm);
+ 	kw_mm_oracle_mm_exit(mm);
+-	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)) && mm && mm != &init_mm)
++	if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)) && mm && mm != &init_mm &&
++	    hw_used)
+ 		kw_host_jit_mmu(KW_MMU_OP_EVICT_ASID, __pa(mm->pgd), 0, 0);
+ #ifdef CONFIG_SMP
+ 	int self = get_cpu();
+@@ -1181,6 +1320,11 @@ void kw_mm_release(struct mm_struct *mm)
+ 		this_cpu_write(kw_tlb_lazy, 0);
+ 		this_cpu_write(kw_tlb_stale, 0);
+ 		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)) && hw_used)
++			this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		else
++			kw_hw_mmu_reset_if_kernel_mapped();
++		this_cpu_write(kw_hw_mmu_active_pgd, 0);
+ 		kw_uaccess_invalidate_local();
+ 		cpumask_clear_cpu(self, mm_cpumask(mm));
+ 		kw_loaded_mm = &init_mm;
+@@ -1193,6 +1337,11 @@ void kw_mm_release(struct mm_struct *mm)
+ 		kw_tlb_lazy = 0;
+ 		kw_tlb_stale = 0;
+ 		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		if (unlikely(READ_ONCE(kw_hw_mmu_asid_ok)) && hw_used)
++			this_cpu_write(kw_hw_mmu_kernel_mapped, false);
++		else
++			kw_hw_mmu_reset_if_kernel_mapped();
++		this_cpu_write(kw_hw_mmu_active_pgd, 0);
+ 		kw_uaccess_invalidate_local();
+ 		kw_loaded_mm = &init_mm;
+ 	}

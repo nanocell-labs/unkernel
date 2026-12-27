@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 27 Dec 2026 16:17:15 +0800
+Subject: [PATCH] arch/wasm: expand inline fast-syscall path for time, uname,
+ umask, getppid, getcpu, and rt_sigprocmask
+
+Complement the zero-trap [vdso] page (clock_gettime, gettimeofday, getcpu,
+getpid..getegid, getrandom) and existing getpid/gettid/get*id inline fast
+paths in do_syscall() by extending the non-sleeping inline leaf fast path
+(bypassing context-tracking, stack randomization, IRQ toggles, and
+sys_call_table indirect dispatch) to cover:
+
+- getppid (RCU read of real_parent tgid)
+- umask (atomic xchg on current->fs->umask)
+- gettimeofday (tz == NULL) and clock_gettime (CLOCK_REALTIME/COARSE and
+  root time_ns CLOCK_MONOTONIC/COARSE/BOOTTIME) via ktime_get_*_ts64()
+- uname (non-blocking down_read_trylock(&uts_sem) when UNAME26 is unset)
+- getcpu (raw_smp_processor_id() and node 0)
+- rt_sigprocmask (read-only nset == NULL query, no-op mask updates, and
+  SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK updates stripping SIGKILL|SIGSTOP
+  under non-blocking spin_trylock(&sighand->siglock) strictly when both
+  private and shared pending signal sets are empty and TIF_SIGPENDING is
+  clear, validating oset writability before mutating current->blocked so
+  nset == oset aliasing is preserved on fallback)
+
+All user memory accesses execute under pagefault_disable() with interrupts
+disabled; any unmapped/unaligned pointer, contention, namespace override,
+or pending signal falls back cleanly to the full do_syscall() path.
+---
+ arch/wasm/kernel/traps.c | 290 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 290 insertions(+)
+
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -5,16 +5,27 @@
+  * kernel (syscall, page fault, illegal instruction, budget/interrupt).
+  */
+ 
++#include <linux/build_bug.h>
+ #include <linux/entry-common.h>
++#include <linux/fs_struct.h>
+ #include <linux/irq-entry-common.h>
+ #include <linux/kw_park.h>
+ #include <linux/math64.h>
+ #include <linux/nospec.h>
++#include <linux/personality.h>
+ #include <linux/ptrace.h>
++#include <linux/rcupdate.h>
++#include <linux/rwsem.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/signal.h>
++#include <linux/spinlock.h>
++#include <linux/stat.h>
+ #include <linux/syscalls.h>
++#include <linux/time_namespace.h>
++#include <linux/timekeeping.h>
++#include <linux/uaccess.h>
++#include <linux/utsname.h>
+ #include <asm/entry.h>
+ #include <asm/irq.h>
+ #include <linux/sched/signal.h>
+@@ -229,6 +240,246 @@ static inline u64 kw_syscall_cost(long nr)
+ 	}
+ }
+ 
++static inline bool kw_in_root_time_ns(void)
++{
++#ifdef CONFIG_TIME_NS
++	return !current->nsproxy || current->nsproxy->time_ns == &init_time_ns;
++#else
++	return true;
++#endif
++}
++
++/*
++ * Non-sleeping inline leaf fast paths executed with IRQs disabled before
++ * context-tracking, stack randomization, or sys_call_table indirect dispatch.
++ * Any fault, contention, namespace override, or pending signal falls back cleanly
++ * to the full do_syscall() path without mutating user or kernel state.
++ */
++static inline bool kw_try_fast_gettimeofday(struct pt_regs *regs)
++{
++	struct __kernel_old_timeval __user *tv =
++		(struct __kernel_old_timeval __user *)regs->user.x[0];
++	void __user *tz = (void __user *)regs->user.x[1];
++	struct __kernel_old_timeval ktv;
++	struct timespec64 ts;
++	unsigned long uncopied;
++
++	if (unlikely(tz != NULL))
++		return false;
++	if (unlikely(!tv)) {
++		regs->user.x[0] = 0;
++		return true;
++	}
++	if (unlikely(!access_ok(tv, sizeof(ktv))))
++		return false;
++
++	ktime_get_real_ts64(&ts);
++	ktv.tv_sec = ts.tv_sec;
++	ktv.tv_usec = ts.tv_nsec / NSEC_PER_USEC;
++
++	pagefault_disable();
++	uncopied = raw_copy_to_user(tv, &ktv, sizeof(ktv));
++	pagefault_enable();
++	if (unlikely(uncopied))
++		return false;
++
++	regs->user.x[0] = 0;
++	return true;
++}
++
++static inline bool kw_try_fast_clock_gettime(struct pt_regs *regs)
++{
++	clockid_t which = (clockid_t)(int)regs->user.x[0];
++	struct __kernel_timespec __user *tp =
++		(struct __kernel_timespec __user *)regs->user.x[1];
++	struct __kernel_timespec kts;
++	struct timespec64 ts;
++	unsigned long uncopied;
++
++	if (unlikely(!tp || !access_ok(tp, sizeof(kts))))
++		return false;
++
++	switch (which) {
++	case CLOCK_REALTIME:
++		ktime_get_real_ts64(&ts);
++		break;
++	case CLOCK_REALTIME_COARSE:
++		ktime_get_coarse_real_ts64(&ts);
++		break;
++	case CLOCK_MONOTONIC:
++		if (unlikely(!kw_in_root_time_ns()))
++			return false;
++		ktime_get_ts64(&ts);
++		break;
++	case CLOCK_MONOTONIC_COARSE:
++		if (unlikely(!kw_in_root_time_ns()))
++			return false;
++		ktime_get_coarse_ts64(&ts);
++		break;
++	case CLOCK_BOOTTIME:
++		if (unlikely(!kw_in_root_time_ns()))
++			return false;
++		ktime_get_boottime_ts64(&ts);
++		break;
++	default:
++		return false;
++	}
++
++	kts.tv_sec = ts.tv_sec;
++	kts.tv_nsec = ts.tv_nsec;
++
++	pagefault_disable();
++	uncopied = raw_copy_to_user(tp, &kts, sizeof(kts));
++	pagefault_enable();
++	if (unlikely(uncopied))
++		return false;
++
++	regs->user.x[0] = 0;
++	return true;
++}
++
++static inline bool kw_try_fast_uname(struct pt_regs *regs)
++{
++	struct new_utsname __user *name =
++		(struct new_utsname __user *)regs->user.x[0];
++	unsigned long uncopied;
++
++	if (unlikely((current->personality & UNAME26) || !current->nsproxy ||
++		     !name || !access_ok(name, sizeof(*name))))
++		return false;
++	if (unlikely(!down_read_trylock(&uts_sem)))
++		return false;
++
++	pagefault_disable();
++	uncopied = raw_copy_to_user(name, utsname(), sizeof(*name));
++	pagefault_enable();
++	up_read(&uts_sem);
++	if (unlikely(uncopied))
++		return false;
++
++	regs->user.x[0] = 0;
++	return true;
++}
++
++static inline bool kw_try_fast_getcpu(struct pt_regs *regs)
++{
++	unsigned int __user *cpup = (unsigned int __user *)regs->user.x[0];
++	unsigned int __user *nodep = (unsigned int __user *)regs->user.x[1];
++	u32 *kcpup = NULL, *knodep = NULL;
++
++	if ((cpup && (unlikely(!access_ok(cpup, sizeof(u32))) ||
++		      ((unsigned long)cpup & (sizeof(u32) - 1)))) ||
++	    (nodep && (unlikely(!access_ok(nodep, sizeof(u32))) ||
++		       ((unsigned long)nodep & (sizeof(u32) - 1)))))
++		return false;
++
++	pagefault_disable();
++	if (cpup) {
++		kcpup = kw_user_addr(cpup, sizeof(u32), true);
++		if (unlikely(!kcpup)) {
++			pagefault_enable();
++			return false;
++		}
++	}
++	if (nodep) {
++		knodep = kw_user_addr(nodep, sizeof(u32), true);
++		if (unlikely(!knodep)) {
++			pagefault_enable();
++			return false;
++		}
++	}
++	if (kcpup)
++		WRITE_ONCE(*kcpup, (u32)raw_smp_processor_id());
++	if (knodep)
++		WRITE_ONCE(*knodep, 0U);
++	pagefault_enable();
++
++	regs->user.x[0] = 0;
++	return true;
++}
++
++/*
++ * Fast-path rt_sigprocmask() for read-only queries (nset == NULL), no-op
++ * updates, and mask updates when no private or shared signal is pending and
++ * TIF_SIGPENDING is clear. Strictly strips SIGKILL|SIGSTOP and validates oset
++ * writability before mutating current->blocked (safe when nset == oset).
++ */
++static inline bool kw_try_fast_rt_sigprocmask(struct pt_regs *regs)
++{
++	int how = (int)regs->user.x[0];
++	const sigset_t __user *nset = (const sigset_t __user *)regs->user.x[1];
++	sigset_t __user *oset = (sigset_t __user *)regs->user.x[2];
++	size_t sigsetsize = (size_t)regs->user.x[3];
++	sigset_t old_set, kset, next_set;
++	u64 *kop = NULL;
++
++	BUILD_BUG_ON(sizeof(sigset_t) != sizeof(u64));
++
++	if (unlikely(sigsetsize != sizeof(sigset_t)))
++		return false;
++	if (oset && (unlikely(!access_ok(oset, sizeof(sigset_t))) ||
++		     ((unsigned long)oset & (sizeof(u64) - 1))))
++		return false;
++
++	old_set = current->blocked;
++	next_set = old_set;
++
++	pagefault_disable();
++	if (nset) {
++		if (unlikely(!access_ok(nset, sizeof(sigset_t)) ||
++			     raw_copy_from_user(&kset, nset, sizeof(sigset_t)))) {
++			pagefault_enable();
++			return false;
++		}
++		sigdelsetmask(&kset, sigmask(SIGKILL) | sigmask(SIGSTOP));
++		switch (how) {
++		case SIG_BLOCK:
++			sigorsets(&next_set, &old_set, &kset);
++			break;
++		case SIG_UNBLOCK:
++			sigandnsets(&next_set, &old_set, &kset);
++			break;
++		case SIG_SETMASK:
++			next_set = kset;
++			break;
++		default:
++			pagefault_enable();
++			return false;
++		}
++	}
++
++	if (oset) {
++		kop = kw_user_addr(oset, sizeof(sigset_t), true);
++		if (unlikely(!kop)) {
++			pagefault_enable();
++			return false;
++		}
++	}
++
++	if (nset && !sigequalsets(&old_set, &next_set)) {
++		if (unlikely(!spin_trylock(&current->sighand->siglock))) {
++			pagefault_enable();
++			return false;
++		}
++		if (unlikely(!sigisemptyset(&current->pending.signal) ||
++			     !sigisemptyset(&current->signal->shared_pending.signal) ||
++			     test_thread_flag(TIF_SIGPENDING))) {
++			spin_unlock(&current->sighand->siglock);
++			pagefault_enable();
++			return false;
++		}
++		current->blocked = next_set;
++		spin_unlock(&current->sighand->siglock);
++	}
++
++	if (kop)
++		WRITE_ONCE(*kop, old_set.sig[0]);
++	pagefault_enable();
++
++	regs->user.x[0] = 0;
++	return true;
++}
++
+ static u64 do_syscall(struct pt_regs *regs)
+ {
+ 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
+@@ -249,6 +500,15 @@ static u64 do_syscall(struct pt_regs *regs)
+ 		case __NR_gettid:
+ 			regs->user.x[0] = task_pid_vnr(current);
+ 			return KW_FAST_ENTRY_COST;
++		case __NR_getppid: {
++			int ppid;
++
++			rcu_read_lock();
++			ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
++			rcu_read_unlock();
++			regs->user.x[0] = ppid;
++			return KW_FAST_ENTRY_COST;
++		}
+ 		case __NR_getuid:
+ 			regs->user.x[0] = from_kuid_munged(current_user_ns(),
+ 							  current_uid());
+@@ -265,6 +525,36 @@ static u64 do_syscall(struct pt_regs *regs)
+ 			regs->user.x[0] = from_kgid_munged(current_user_ns(),
+ 							  current_egid());
+ 			return KW_FAST_ENTRY_COST;
++		case __NR_umask:
++			if (likely(current->fs)) {
++				int mask = (int)regs->user.x[0];
++
++				regs->user.x[0] = (unsigned long)(long)
++					xchg(&current->fs->umask,
++					     mask & S_IRWXUGO);
++				return KW_FAST_ENTRY_COST;
++			}
++			break;
++		case __NR_gettimeofday:
++			if (likely(kw_try_fast_gettimeofday(regs)))
++				return KW_FAST_ENTRY_COST;
++			break;
++		case __NR_clock_gettime:
++			if (likely(kw_try_fast_clock_gettime(regs)))
++				return KW_FAST_ENTRY_COST;
++			break;
++		case __NR_uname:
++			if (likely(kw_try_fast_uname(regs)))
++				return KW_FAST_ENTRY_COST;
++			break;
++		case __NR_getcpu:
++			if (likely(kw_try_fast_getcpu(regs)))
++				return KW_FAST_ENTRY_COST;
++			break;
++		case __NR_rt_sigprocmask:
++			if (likely(kw_try_fast_rt_sigprocmask(regs)))
++				return KW_FAST_ENTRY_COST;
++			break;
+ 		}
+ 	}
+ 
