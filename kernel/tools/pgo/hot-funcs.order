@@ -14,7 +14,9 @@ do_syscall_slow
 .La64.decode.exec
 copy_process
 __zap_vma_range
+.La64.opexec.runOps
 .La64.opexec.execGeneric
+.La64.opexec.generic.execGeneric
 filemap_map_pages
 __tlb_remove_folio_pages_size
 .La64.simd_arith.threeSame
@@ -32,6 +34,8 @@ ktime_get_with_offset
 .La64.decode.route
 .Lemu.kwemu.Cpu.jitLoadSplit
 .La64.opexec.jitGeneric
+.La64.opexec.generic.jitGeneric
+.La64.opexec.generic.jitFp
 
 # === Tier 0: arch/wasm entry, uaccess fast-path, fault/TLB & kwemu execution bridge (59 funcs) ===
 exit_to_user_mode_loop
