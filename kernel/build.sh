@@ -107,8 +107,8 @@
 #   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
 #   WASM_OPT=path  wasm-opt for the 32-bit lowering (default: vendor/toolchain/binaryen,
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
-#   KW_WASM_OPT_PRESET=name  offline Binaryen + PGO preset for kernel/tools/opt-vmlinux.mjs
-#                  (default: O3-pgo; `none` falls back to plain `wasm-opt -O2`)
+#   KW_WASM_OPT_PRESET=name  offline Binaryen preset for kernel/tools/opt-vmlinux.mjs
+#                  (default: O2; `none` falls back to plain `wasm-opt -O2`)
 set -euo pipefail
 
 . "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
@@ -489,12 +489,13 @@ lower_kernel() {
 	fi
 	if [ -z "$preset" ]; then
 		if [ "$variant" = micro ]; then
-			preset=strip-Os-pgo
+			preset=Os
 		else
 			# Keep the "name" section on up, smp, headless, and headless-smp so
 			# kwdiff --remap produces compact UP->SMP patches for both unkernel.wasm
 			# and unkernel-headless.wasm (and stack dumps remain symbolicated).
-			preset=O3-pgo
+			# Use plain -O2 (no -O3, no PGO reorder) for better Cranelift codegen.
+			preset=O2
 		fi
 	fi
 	wasm_opt="$(find_wasm_opt)"
