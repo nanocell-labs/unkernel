@@ -89,3 +89,6 @@ wasm-add-kw_micro_defconfig.patch
 arch-wasm/expand-inline-fast-syscall-path-for-time-u.patch
 arch-wasm/lazy-per-process-CAP_HW_MMU-activation-on-.patch
 arch-wasm/outline-cold-and-slow-paths-from-user_mode.patch
+mm-colored-64-KiB-empty_zero_page-and-mixed-RO-RW-hw.patch
+arch-wasm/align-mmap-ELF-stack-and-ASLR-virtual-addr.patch
+mm-host-granularity-contiguous-split-page-cache-allo.patch

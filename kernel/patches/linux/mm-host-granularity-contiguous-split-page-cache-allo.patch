@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 11:47:25 +0000
+Subject: [PATCH] mm: host-granularity contiguous split-page cache allocation
+ for file and shmem on arch/wasm
+
+Add kw_alloc_aligned_order0() in arch/wasm/mm/tlb.c with a per-CPU order-2/4 split-page cluster cache so sequential order-0 allocations for tmpfs/shmem, ext4 writes, single-page file reads, and z_erofs readahead_expand() receive physically contiguous host-granularity-aligned order-0 pages with (pfn & (step - 1)) == (index & (step - 1)), without THP overhead.
+
+In mm/readahead.c page_cache_ra_unbounded(), align readahead chunks to host MMU granularity when kw_hw_mmu_gran > PAGE_SIZE and allocate cold aligned chunks via one alloc_pages(order) + split_page() call, releasing unused tail subpages cleanly via folio_put().
+---
+ arch/wasm/include/asm/kwcpu.h |   2 +
+ arch/wasm/mm/tlb.c            |  88 ++++++++++++++++++++++
+ mm/filemap.c                  |  20 ++++-
+ mm/readahead.c                | 134 ++++++++++++++++++++++++++++++++--
+ mm/shmem.c                    |  10 +++
+ 5 files changed, 244 insertions(+), 10 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -28,8 +28,10 @@ u32 kw_get_hw_mmu_gran(const struct kw_cpu *cpu);
+  * Host-granularity fault_around & single-call contiguous MMU_OP_MAP prefill
+  * (arch/wasm/mm/tlb.c, mm/memory.c).
+  */
++struct folio;
+ struct vm_area_struct;
+ extern unsigned int kw_fault_around_win_pages;
++struct folio *kw_alloc_aligned_order0(gfp_t gfp, pgoff_t index);
+ void kw_hw_mmu_prefill_range(struct mm_struct *mm, unsigned long base,
+ 			     unsigned int nr_pages, unsigned long pfn_base,
+ 			     bool writable);
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -20,7 +20,10 @@
+ #include <linux/gfp.h>
+ #include <linux/init.h>
+ #include <linux/memblock.h>
++#include <linux/highmem.h>
++#include <linux/log2.h>
+ #include <linux/mm.h>
++#include <linux/preempt.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/kw_park.h>
+@@ -134,6 +137,91 @@ static int __init kw_fault_around_param(char *arg)
+ }
+ early_param("kw.fault_around", kw_fault_around_param);
+ 
++#define KW_ALIGN_CACHE_MAX_PAGES	16
++
++struct kw_order0_cache {
++	struct page *slots[KW_ALIGN_CACHE_MAX_PAGES];
++	unsigned int order;
++};
++static DEFINE_PER_CPU(struct kw_order0_cache, kw_order0_cache);
++
++/*
++ * Allocate an order-0 folio whose physical PFN matches (index & (step - 1))
++ * for the host hardware MMU granularity (step = 4 for 16 KiB, 16 for 64 KiB).
++ * Refills a per-CPU cluster cache from one alloc_pages(order) + split_page()
++ * block so sequential file/shmem indices 0, 1, 2, 3 receive physically
++ * contiguous aligned order-0 pages without THP overhead.
++ */
++struct folio *kw_alloc_aligned_order0(gfp_t gfp, pgoff_t index)
++{
++	unsigned int gran = kw_hw_mmu_gran;
++	unsigned int gran_pages, order, step, sub, k;
++	unsigned long flags;
++	struct kw_order0_cache *c;
++	struct page *page = NULL, *base;
++	struct page *stale[KW_ALIGN_CACHE_MAX_PAGES];
++	unsigned int nr_stale = 0;
++	gfp_t alloc_gfp;
++
++	if (likely(gran <= PAGE_SIZE) || unlikely(!in_task()))
++		return NULL;
++	if (unlikely(!(gfp & __GFP_MOVABLE) ||
++		     (gfp & (__GFP_DMA | __GFP_DMA32 | __GFP_HIGHMEM))))
++		return NULL;
++	gran_pages = gran >> PAGE_SHIFT;
++	if (unlikely(gran_pages <= 1 || !is_power_of_2(gran_pages)))
++		return NULL;
++
++	order = min_t(unsigned int, ilog2(gran_pages), 4);
++	step = 1U << order;
++	sub = (unsigned int)(index & (step - 1));
++
++	local_irq_save(flags);
++	c = this_cpu_ptr(&kw_order0_cache);
++	if (c->order == order && c->slots[sub]) {
++		page = c->slots[sub];
++		c->slots[sub] = NULL;
++	}
++	local_irq_restore(flags);
++
++	if (page) {
++		if (gfp & __GFP_ZERO)
++			clear_highpage(page);
++		return page_folio(page);
++	}
++
++	alloc_gfp = (gfp & ~(__GFP_COMP | __GFP_ZERO | __GFP_NOFAIL)) |
++		    __GFP_NOWARN | __GFP_NORETRY;
++	base = alloc_pages(alloc_gfp, order);
++	if (!base)
++		return NULL;
++
++	split_page(base, order);
++	page = base + sub;
++
++	local_irq_save(flags);
++	c = this_cpu_ptr(&kw_order0_cache);
++	for (k = 0; k < KW_ALIGN_CACHE_MAX_PAGES; k++) {
++		if (c->slots[k]) {
++			stale[nr_stale++] = c->slots[k];
++			c->slots[k] = NULL;
++		}
++	}
++	c->order = order;
++	for (k = 0; k < step; k++) {
++		if (k != sub)
++			c->slots[k] = base + k;
++	}
++	local_irq_restore(flags);
++
++	for (k = 0; k < nr_stale; k++)
++		put_page(stale[k]);
++
++	if (gfp & __GFP_ZERO)
++		clear_highpage(page);
++	return page_folio(page);
++}
++
+ /*
+  * Issue one single contiguous MMU_OP_MAP for a physically contiguous,
+  * host-granularity-aligned [base, base + nr_pages * PAGE_SIZE) block just
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -51,6 +51,9 @@
+ #include <linux/pgalloc.h>
+ 
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_WASM
++#include <asm/kwcpu.h>
++#endif
+ #include "internal.h"
+ 
+ #define CREATE_TRACE_POINTS
+@@ -2044,7 +2047,12 @@ struct folio *__filemap_get_folio_mpol(struct address_space *mapping,
+ 			err = -ENOMEM;
+ 			if (order > min_order)
+ 				alloc_gfp |= __GFP_NORETRY | __GFP_NOWARN;
+-			folio = filemap_alloc_folio(alloc_gfp, order, policy);
++#ifdef CONFIG_WASM
++			if (order == 0 && !policy && kw_hw_mmu_gran > PAGE_SIZE)
++				folio = kw_alloc_aligned_order0(alloc_gfp, index);
++			if (!folio)
++#endif
++				folio = filemap_alloc_folio(alloc_gfp, order, policy);
+ 			if (!folio)
+ 				continue;
+ 
+@@ -2656,7 +2664,15 @@ static int filemap_create_folio(struct kiocb *iocb, struct folio_batch *fbatch)
+ 	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_WAITQ))
+ 		return -EAGAIN;
+ 
+-	folio = filemap_alloc_folio(mapping_gfp_mask(mapping), min_order, NULL);
++#ifdef CONFIG_WASM
++	if (min_order == 0 && kw_hw_mmu_gran > PAGE_SIZE)
++		folio = kw_alloc_aligned_order0(mapping_gfp_mask(mapping),
++						iocb->ki_pos >> PAGE_SHIFT);
++	else
++		folio = NULL;
++	if (!folio)
++#endif
++		folio = filemap_alloc_folio(mapping_gfp_mask(mapping), min_order, NULL);
+ 	if (!folio)
+ 		return -ENOMEM;
+ 	if (iocb->ki_flags & IOCB_DONTCACHE)
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -132,6 +132,11 @@
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/readahead.h>
+ 
++#ifdef CONFIG_WASM
++#include <linux/highmem.h>
++#include <linux/log2.h>
++#include <asm/kwcpu.h>
++#endif
+ #include "internal.h"
+ 
+ /*
+@@ -193,11 +198,17 @@ static void read_pages(struct readahead_control *rac)
+ }
+ 
+ static struct folio *ractl_alloc_folio(struct readahead_control *ractl,
+-				       gfp_t gfp_mask, unsigned int order)
++				       gfp_t gfp_mask, unsigned int order,
++				       pgoff_t index)
+ {
+-	struct folio *folio;
++	struct folio *folio = NULL;
+ 
+-	folio = filemap_alloc_folio(gfp_mask, order, NULL);
++#ifdef CONFIG_WASM
++	if (order == 0 && kw_hw_mmu_gran > PAGE_SIZE)
++		folio = kw_alloc_aligned_order0(gfp_mask, index);
++#endif
++	if (!folio)
++		folio = filemap_alloc_folio(gfp_mask, order, NULL);
+ 	if (folio && ractl->dropbehind)
+ 		__folio_set_dropbehind(folio);
+ 
+@@ -227,6 +238,10 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 	gfp_t gfp_mask = readahead_gfp_mask(mapping);
+ 	unsigned long mark = ULONG_MAX, i = 0;
+ 	unsigned int min_nrpages = mapping_min_folio_nrpages(mapping);
++#ifdef CONFIG_WASM
++	unsigned int kw_order = 0;
++	unsigned long kw_step = 1;
++#endif
+ 
+ 	/*
+ 	 * Partway through the readahead operation, we will have added
+@@ -261,15 +276,117 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 		mark = ra_folio_index - index;
+ 	}
+ 	nr_to_read += readahead_index(ractl) - index;
++#ifdef CONFIG_WASM
++	if (kw_hw_mmu_gran > PAGE_SIZE && min_nrpages == 1) {
++		unsigned int gran_pages = kw_hw_mmu_gran >> PAGE_SHIFT;
++
++		if (gran_pages > 1 && is_power_of_2(gran_pages)) {
++			unsigned long aligned_idx, orig_end, aligned_end;
++			loff_t isize;
++
++			kw_order = min_t(unsigned int, ilog2(gran_pages), 4);
++			kw_step = 1UL << kw_order;
++			aligned_idx = round_down(index, kw_step);
++			orig_end = index + nr_to_read;
++			aligned_end = round_up(orig_end, kw_step);
++			isize = i_size_read(mapping->host);
++			if (isize > 0) {
++				unsigned long eof_pages =
++					DIV_ROUND_UP_ULL((u64)isize, PAGE_SIZE);
++
++				if (aligned_end > eof_pages)
++					aligned_end = max(orig_end, eof_pages);
++			} else {
++				aligned_end = orig_end;
++			}
++			if (mark != ULONG_MAX)
++				mark += index - aligned_idx;
++			index = aligned_idx;
++			nr_to_read = aligned_end - index;
++		}
++	}
++#endif
+ 	ractl->_index = index;
+ 
+ 	/*
+ 	 * Preallocate as many pages as we will need.
+ 	 */
+ 	while (i < nr_to_read) {
+-		struct folio *folio = xa_load(&mapping->i_pages, index + i);
++		struct folio *folio;
+ 		int ret;
+ 
++#ifdef CONFIG_WASM
++		if (kw_order > 0 && (((index + i) & (kw_step - 1)) == 0)) {
++			unsigned long chunk_nr = min(kw_step, nr_to_read - i);
++			unsigned long k;
++			bool any_present = false;
++
++			for (k = 0; k < chunk_nr; k++) {
++				struct folio *ex =
++					xa_load(&mapping->i_pages, index + i + k);
++
++				if (ex && !xa_is_value(ex)) {
++					any_present = true;
++					break;
++				}
++			}
++			if (!any_present) {
++				gfp_t alloc_gfp =
++					(gfp_mask & ~(__GFP_COMP | __GFP_ZERO |
++						      __GFP_NOFAIL)) |
++					__GFP_NOWARN | __GFP_NORETRY;
++				struct page *base = alloc_pages(alloc_gfp, kw_order);
++
++				if (base) {
++					bool oom = false, chunk_done = true;
++
++					split_page(base, kw_order);
++					for (k = 0; k < chunk_nr; k++) {
++						struct folio *cf = page_folio(base + k);
++
++						if (unlikely(gfp_mask & __GFP_ZERO))
++							clear_highpage(base + k);
++						if (ractl->dropbehind)
++							__folio_set_dropbehind(cf);
++						ret = filemap_add_folio(mapping, cf,
++									index + i + k,
++									gfp_mask);
++						if (ret < 0) {
++							unsigned long j;
++
++							folio_put(cf);
++							for (j = k + 1; j < kw_step; j++)
++								folio_put(page_folio(base + j));
++							if (ret == -ENOMEM) {
++								oom = true;
++								break;
++							}
++							read_pages(ractl);
++							ractl->_index += min_nrpages;
++							i = ractl->_index - index;
++							chunk_done = false;
++							break;
++						}
++						if (i + k == mark)
++							folio_set_readahead(cf);
++						ractl->_workingset |=
++							folio_test_workingset(cf);
++						ractl->_nr_pages += 1;
++					}
++					if (oom)
++						break;
++					if (chunk_done) {
++						for (k = chunk_nr; k < kw_step; k++)
++							folio_put(page_folio(base + k));
++						i += chunk_nr;
++					}
++					continue;
++				}
++			}
++		}
++#endif
++
++		folio = xa_load(&mapping->i_pages, index + i);
+ 		if (folio && !xa_is_value(folio)) {
+ 			/*
+ 			 * Page already present?  Kick off the current batch
+@@ -286,7 +403,8 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 		}
+ 
+ 		folio = ractl_alloc_folio(ractl, gfp_mask,
+-					mapping_min_folio_order(mapping));
++					mapping_min_folio_order(mapping),
++					index + i);
+ 		if (!folio)
+ 			break;
+ 
+@@ -460,7 +578,7 @@ static inline int ra_alloc_folio(struct readahead_control *ractl, pgoff_t index,
+ 		pgoff_t mark, unsigned int order, gfp_t gfp)
+ {
+ 	int err;
+-	struct folio *folio = ractl_alloc_folio(ractl, gfp, order);
++	struct folio *folio = ractl_alloc_folio(ractl, gfp, order, index);
+ 
+ 	if (!folio)
+ 		return -ENOMEM;
+@@ -808,7 +926,7 @@ void readahead_expand(struct readahead_control *ractl,
+ 		if (folio && !xa_is_value(folio))
+ 			return; /* Folio apparently present */
+ 
+-		folio = ractl_alloc_folio(ractl, gfp_mask, min_order);
++		folio = ractl_alloc_folio(ractl, gfp_mask, min_order, index);
+ 		if (!folio)
+ 			return;
+ 
+@@ -837,7 +955,7 @@ void readahead_expand(struct readahead_control *ractl,
+ 		if (folio && !xa_is_value(folio))
+ 			return; /* Folio apparently present */
+ 
+-		folio = ractl_alloc_folio(ractl, gfp_mask, min_order);
++		folio = ractl_alloc_folio(ractl, gfp_mask, min_order, index);
+ 		if (!folio)
+ 			return;
+ 
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -86,6 +86,9 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ 
+ #include <linux/uaccess.h>
+ 
++#ifdef CONFIG_WASM
++#include <asm/kwcpu.h>
++#endif
+ #include "internal.h"
+ 
+ #define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
+@@ -2203,6 +2206,13 @@ static struct folio *shmem_alloc_folio(gfp_t gfp, int order,
+ 	pgoff_t ilx;
+ 	struct folio *folio;
+ 
++#ifdef CONFIG_WASM
++	if (order == 0 && kw_hw_mmu_gran > PAGE_SIZE) {
++		folio = kw_alloc_aligned_order0(gfp, index);
++		if (folio)
++			return folio;
++	}
++#endif
+ 	mpol = shmem_get_pgoff_policy(info, index, order, &ilx);
+ 	folio = folio_alloc_mpol(gfp, order, mpol, ilx, numa_node_id());
+ 	mpol_cond_put(mpol);
