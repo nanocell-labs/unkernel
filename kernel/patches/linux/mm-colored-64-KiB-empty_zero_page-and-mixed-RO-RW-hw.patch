@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 11:46:29 +0000
+Subject: [PATCH] mm: colored 64 KiB empty_zero_page and mixed RO/RW hw_mmu
+ prefill on arch/wasm
+
+Enable __HAVE_COLOR_ZERO_PAGE on arch/wasm with a 64 KiB-aligned zero block (16 x 4 KiB pages) so every 16 KiB / 64 KiB aligned anonymous zero-read range maps to physically contiguous, host-granularity-aligned zero PFNs, and issue a single contiguous MMU_OP_MAP prefill in kw_try_batch_anon_zero_read().
+
+In kw_hw_mmu_prefill_ptes(), promote mixed RO/RW host-granularity runs to MMU_PROT_RW when any mapped subpage has pte_write(), relying on the 4 KiB hw_perm[] bitmap to enforce RO subpages (matching kwemu).
+---
+ arch/wasm/include/asm/pgtable.h | 11 +++++++++++
+ arch/wasm/mm/init.c             | 17 +++++++++++++++++
+ arch/wasm/mm/tlb.c              | 17 +++++++++++++----
+ mm/memory.c                     | 14 +++++++++-----
+ 4 files changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -98,6 +98,17 @@
+ extern pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ extern void paging_init(void);
+ 
++/*
++ * Colored 64 KiB-aligned zero page array (init.c): ensures every 16 KiB or
++ * 64 KiB aligned anonymous zero-read range maps to physically contiguous,
++ * host-granularity-aligned zero PFNs for CAP_HW_MMU memory-1 prefills.
++ */
++#define __HAVE_COLOR_ZERO_PAGE
++extern unsigned long empty_zero_page;
++extern unsigned long zero_page_mask;
++#define ZERO_PAGE(vaddr) \
++	(virt_to_page((void *)(empty_zero_page + (((unsigned long)(vaddr)) & zero_page_mask))))
++
+ /* --- conversions ------------------------------------------------------ */
+ 
+ static inline unsigned long __page_val_to_pfn(unsigned long val)
+diff --git a/arch/wasm/mm/init.c b/arch/wasm/mm/init.c
+--- a/arch/wasm/mm/init.c
++++ b/arch/wasm/mm/init.c
+@@ -5,12 +5,29 @@
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/export.h>
++#include <linux/sizes.h>
+ #include <asm/page.h>
+ #include <asm/pgalloc.h>
+ 
+ /* init_mm's page table: never holds anything (kernel memory is unmapped). */
+ pgd_t swapper_pg_dir[PTRS_PER_PGD] __page_aligned_bss;
+ 
++unsigned long empty_zero_page __ro_after_init;
++EXPORT_SYMBOL(empty_zero_page);
++unsigned long zero_page_mask __ro_after_init;
++EXPORT_SYMBOL(zero_page_mask);
++
++void __init arch_setup_zero_pages(void)
++{
++	/*
++	 * Reserve a 64 KiB-aligned zero-filled block (16 x 4 KiB pages) so
++	 * ZERO_PAGE(vaddr) yields physically contiguous aligned PFNs across
++	 * both 16 KiB (Apple Silicon) and 64 KiB (Windows) host MMU granules.
++	 */
++	empty_zero_page = (unsigned long)memblock_alloc_or_panic(SZ_64K, SZ_64K);
++	zero_page_mask = (SZ_64K - 1) & PAGE_MASK;
++}
++
+ void __init arch_zone_limits_init(unsigned long *max_zone_pfns)
+ {
+ 	max_zone_pfns[ZONE_NORMAL] = memory_end >> PAGE_SHIFT;
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -210,7 +210,6 @@ void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
+ 		unsigned long p0_val = pte_val(READ_ONCE(ptep[off]));
+ 		unsigned long base_pfn;
+ 		unsigned int run = 0;
+-		bool all_writable = writable;
+ 
+ 		if (!(p0_val & _PAGE_PRESENT) || !(p0_val & _PAGE_USER)) {
+ 			off += step;
+@@ -228,14 +227,24 @@ void kw_hw_mmu_prefill_ptes(struct mm_struct *mm, unsigned long base,
+ 				break;
+ 			if (__page_val_to_pfn(v) != base_pfn + run)
+ 				break;
+-			if (!(v & _PAGE_WRITE))
+-				all_writable = false;
+ 			run++;
+ 		}
+ 		run = rounddown(run, step);
+ 		if (run >= step) {
++			/*
++			 * If any mapped subpage in the host granule is writable,
++			 * map the host slot RW and rely on the 4 KiB hw_perm[]
++			 * table to enforce RO subpages (matching kwemu).
++			 */
++			bool any_writable = writable;
++			unsigned int k;
++
++			for (k = 0; !any_writable && k < run; k++) {
++				if (pte_write(READ_ONCE(ptep[off + k])))
++					any_writable = true;
++			}
+ 			kw_hw_mmu_prefill_range(mm, base + ((unsigned long)off << PAGE_SHIFT),
+-						run, base_pfn, all_writable);
++						run, base_pfn, any_writable);
+ 			off += run;
+ 		} else {
+ 			off += step;
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -6024,12 +6024,16 @@ static int kw_try_batch_anon_zero_read(struct vm_fault *vmf)
+ 			continue;
+ 		}
+ 
+-		entry = pte_mkspecial(pfn_pte(zero_pfn(base),
+-					      vma->vm_page_prot));
+-		for (i = 0; i < nr; i++)
+-			set_pte_at(mm, base + ((unsigned long)i << PAGE_SHIFT),
+-				   vmf->pte + i, entry);
++		for (i = 0; i < nr; i++) {
++			unsigned long addr_i =
++				base + ((unsigned long)i << PAGE_SHIFT);
++
++			entry = pte_mkspecial(pfn_pte(zero_pfn(addr_i),
++						      vma->vm_page_prot));
++			set_pte_at(mm, addr_i, vmf->pte + i, entry);
++		}
+ 		update_mmu_cache_range(vmf, vma, base, vmf->pte, nr);
++		kw_hw_mmu_prefill_range(mm, base, nr, zero_pfn(base), false);
+ 		kw_fault_stat_add(KW_FSTAT_ZERO_BATCH, 1);
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		return 0;
